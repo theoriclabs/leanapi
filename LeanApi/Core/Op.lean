@@ -15,6 +15,26 @@ Scope-polymorphic `bodyWithResources` a native adapter runs. -/
 namespace LeanApi.Core
 open Ontology LeanDb.Model
 
+/-- Private unless an anonymous, read-only HTTP route explicitly opts in. -/
+inductive CachePolicy where
+  | privateNoStore
+  | publicRevalidate (maxAgeSec : Nat) (staleWhileRevalidateSec : Nat := 60)
+  | publicETag (maxAgeSec : Nat := 0)
+  deriving Inhabited, Repr, BEq
+
+/-- Per-operation cache declaration for generated native apps. Only an anonymous
+query can have an instance. Queries without a declaration are private. All reads that
+govern a revision validator belong in `readEntities`, using the backend's names. -/
+class QueryCache (operation : Operation .query (fun _ => Unit) Input Output Error) where
+  policy : CachePolicy
+  readEntities : List String := []
+
+/-- Host capability for a command's typed preparation. Emit returns false after
+disconnect. Long-running workers can check cancellation between reports. -/
+structure ProgressReporter (Progress : Type) where
+  emit : Progress → IO Bool
+  isCancelled : BaseIO Bool
+
 /-- The server's clock reading. Only `Clock.now` (or an explicitly trusted adapter) can
 produce one, so a rule or write that takes `Now` cannot be fed a time from the request
 (coordination decision 14). It coerces to `Time`, so `now < p.date` elaborates. -/

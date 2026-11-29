@@ -98,6 +98,19 @@ export const record = fields => {
   return Object.freeze({ encode: (value, path = []) => map('encode', value, path), decode: (value, path = []) => map('decode', value, path) });
 };
 
+// Omitted query options use the same wire value as an explicit Lean Option.none.
+export const withOptionalQuery = (codec, names) => Object.freeze({
+  encode(value, path = []) {
+    if (!isObject(value)) return codec.encode(value, path);
+    const fields = { ...value };
+    for (const name of names)
+      if (!Object.hasOwn(fields, name) || fields[name] == null)
+        Object.defineProperty(fields, name, { value: { tag: 'none' }, enumerable: true });
+    return codec.encode(fields, path);
+  },
+  decode: codec.decode,
+});
+
 // Decision 15: a payload-free case is the bare string "tag" on the wire; the value stays
 // `{tag, value: null}` in JavaScript. The milestone-1 `{tag, value: null}` wire form still decodes.
 export const variant = cases => {

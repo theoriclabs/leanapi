@@ -54,6 +54,8 @@ structure Req where
   remoteAddr : Option String := none
   /-- Strings set by middleware (`request-id`, `client-ip`, `scheme`, ...). -/
   locals : List (String × String) := []
+  /-- A query pair failed percent or UTF-8 decoding. -/
+  queryMalformed : Bool := false
 
 instance : Inhabited Req := ⟨{}⟩
 
@@ -120,8 +122,9 @@ def mk' (method : Method) (target : String) (headers : List (String × String) :
   let trailing := raw.length > 1 && raw.getLast? == some ""
   let raw := if raw == [""] then [] else if trailing then raw.dropLast else raw
   let segs := raw.map fun s => (Url.percentDecode s).getD s
+  let query := Url.parseForm queryPart
   { method, target, path := segs, trailingSlash := trailing
-    query := (Url.parseForm queryPart).getD []
+    query := query.getD [], queryMalformed := query.isNone
     headers := headers.map fun (k, v) => (k.toLower, v), body }
 
 end Req
@@ -131,3 +134,32 @@ end Req
 abbrev App := Req → IO Res
 
 end LeanApi
+
+namespace LeanApi.Http
+
+private def quality (params : List String) : Nat :=
+  match params.find? (fun parameter => (parameter.trimAscii.toString.toLower).startsWith "q=") with
+  | none => 1000
+  | some parameter =>
+    let value := (parameter.trimAscii.toString.drop 2).toString
+    if value == "1" || value == "1." || value == "1.0" || value == "1.00" || value == "1.000" then 1000
+    else if value.startsWith "0." then
+      let digits := (value.drop 2).toString
+      if digits.length > 3 then 0
+      else ((digits ++ "000").take 3).toString.toNat?.getD 0
+    else 0
+
+/-- Streaming requires an explicit SSE media range. Honor the quality of explicit JSON
+and prefer SSE on a tie so `text/event-stream, application/json` can request fallback. -/
+def acceptsSse (req : Req) : Bool := Id.run do
+  let mut sse := 0
+  let mut json := 0
+  for header in req.headerAll "accept" do
+    for range in header.splitOn "," do
+      let parts := range.splitOn ";"
+      let media := (parts.headD "").trimAscii.toString.toLower
+      if media == "text/event-stream" then sse := max sse (quality parts.tail)
+      if media == "application/json" then json := max json (quality parts.tail)
+  return sse > 0 && sse ≥ json
+
+end LeanApi.Http

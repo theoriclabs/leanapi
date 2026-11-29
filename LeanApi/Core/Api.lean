@@ -1,4 +1,5 @@
 import LeanApi.Core.Publish
+import LeanApi.Core.UrlParam
 
 /-! # Endpoints read off function types (portable half of DDD-LAPI-05)
 
@@ -7,6 +8,7 @@ def api : Api := [
   post "/members"             register,
   post "/books"               addBook,
   get  "/books/:book"         getBook,
+  getQuery "/search"          search,
   post "/books/:book/loans"   borrow
 ]
 ```
@@ -27,8 +29,8 @@ api                  : Api := [api.register, api.addBook, api.getBook.endpoint, 
 All are built from the same entries, so they cannot disagree. `get` requires a `ReadOp`;
 `post` requires an `Op`. A path parameter `:name` binds the argument with that name; a
 parameter with no matching argument, or bound to an argument whose type has no path codec,
-is a compile error naming both. Arguments that are not path parameters (and not the actor)
-come from the request body. -/
+is a compile error naming both. A `getQuery` endpoint binds all other inputs from the
+query string. A `post` endpoint reads its remaining inputs from the request body. -/
 
 namespace LeanApi.Core
 open Ontology LeanDb.Model
@@ -54,6 +56,8 @@ structure Endpoint (Input Error Output : Type) where
   pathParams : List String
   /-- Path fields already given (`api.borrow book`), as wire values. -/
   bound : List (String × Lean.Json) := []
+  queryParams : List Contract.Http.QueryParameter := []
+  boundPathText : List (String × String) := []
 
 /-- An endpoint with its types erased, for serving, manifests and allowlists. -/
 structure AnyEndpoint where
@@ -99,14 +103,21 @@ class PublishedOperation {α : Sort u} (f : α) (kind : outParam Contract.Operat
 path-bindable field of `Input`. -/
 def PathParametersBound (_path : String) (_Input : Type) : Prop := True
 
+/-- Query descriptors checked against the endpoint's path and input type. -/
+def QueryParameters (_path : String) (_Input : Type) := List Contract.Http.QueryParameter
+
 /-- Give the path field `name` (wire value). -/
-def Endpoint.bindPath (endpoint : Endpoint I E O) (name : String) (value : Lean.Json) : Endpoint I E O :=
-  { endpoint with bound := endpoint.bound.filter (·.1 != name) ++ [(name, value)] }
+def Endpoint.bindPath (endpoint : Endpoint I E O) (name : String) (value : Lean.Json)
+    (text : Option String := none) : Endpoint I E O :=
+  { endpoint with
+    bound := endpoint.bound.filter (·.1 != name) ++ [(name, value)]
+    boundPathText := endpoint.boundPathText.filter (·.1 != name) ++ (text.map fun text => (name, text)).toList }
 
 /-- A path field's text: a reference's integer, or a string (portable; no JSON printer). -/
 def pathText : Lean.Json → String
   | .num n => if n.exponent == 0 then toString n.mantissa else "?"
   | .str text => text
+  | .bool value => toString value
   | _ => "?"
 
 /-- The concrete path with bound fields substituted (`/books/7/loans`). -/
@@ -114,7 +125,7 @@ def Endpoint.concretePath (endpoint : Endpoint I E O) : String :=
   "/".intercalate ((pathSegments endpoint.path).map fun segment =>
     match segmentParameter? segment with
     | some name => match endpoint.bound.lookup name with
-      | some value => pathText value
+      | some value => Contract.Http.percentEncode ((endpoint.boundPathText.lookup name).getD (pathText value))
       | none => segment
     | none => segment)
 
@@ -122,6 +133,24 @@ def Endpoint.post (path : String) (operation : Operation .command A I O E) : End
   { kind := .command, Actor := A, operation, method := .post, path, pathParams := pathParameters path }
 def Endpoint.get (path : String) (operation : Operation .query A I O E) : Endpoint I E O :=
   { kind := .query, Actor := A, operation, method := .get, path, pathParams := pathParameters path }
+
+def Endpoint.getQuery (path : String) (operation : Operation .query A I O E)
+    (queryParams : QueryParameters path I) : Endpoint I E O :=
+  { Endpoint.get path operation with queryParams }
+
+open Lean Meta in
+/-- The nondependent fields of an operation's input record. -/
+def inputFields (input : Expr) : MetaM (Array (String × Expr)) := do
+  let input ← whnf input
+  let env ← getEnv
+  let .const structName _ := input.getAppFn | return #[]
+  unless isStructure env structName do return #[]
+  (getStructureFields env structName).mapM fun field => do
+    let projection ← getConstInfo (structName ++ field)
+    let fieldType ← forallTelescopeReducing projection.type fun _ body => pure body
+    if fieldType.hasFVar || fieldType.hasLooseBVars then
+      throwError "dependent input field {field} cannot be bound from a URL"
+    return (field.toString, fieldType)
 
 open Lean Meta Elab in
 /-- Check the path parameters of a `PathParametersBound path Input` goal. -/
@@ -131,16 +160,39 @@ elab "path_parameters" : tactic => Tactic.liftMetaTactic fun goal => do
       guard (target.isAppOfArity ``PathParametersBound 2)
       pure (target.appFn!.appArg!, target.appArg!)) | throwError "path_parameters: unexpected goal"
   let .lit (.strVal path) ← whnf path | throwError "path_parameters: the path must be a string literal"
-  let input ← whnf input
-  let env ← getEnv
-  let fields := match input.getAppFn with
-    | .const c _ => getStructureFields env c
-    | _ => #[]
+  let fields : Array (String × Expr) ← LeanApi.Core.inputFields input
   for parameter in pathParameters path do
-    unless fields.contains (.mkSimple parameter) do
-      throwError "path parameter `:{parameter}` in \"{path}\" has no matching argument (arguments: {fields.toList})"
+    let some field := fields.find? (fun field : String × Expr => field.1 == parameter)
+      | throwError "path parameter `:{parameter}` in \"{path}\" has no matching argument (arguments: {fields.toList.map Prod.fst})"
+    unless (← resolvePathParam? field.2).isSome do
+      throwError "path parameter `:{parameter}` in \"{path}\" binds {field.2}, which has no path codec"
   goal.assign (mkConst ``True.intro)
   return []
+
+open Lean Meta Elab in
+/-- Collect descriptors for the input fields left over after path binding. -/
+elab "query_parameters" : tactic => Tactic.liftMetaTactic fun goal => do
+  let target ← instantiateMVars (← goal.getType)
+  unless target.isAppOfArity ``QueryParameters 2 do
+    throwError "query_parameters: unexpected goal"
+  let .lit (.strVal path) ← whnf target.appFn!.appArg!
+    | throwError "query_parameters: the path must be a string literal"
+  let fields : Array (String × Expr) ← LeanApi.Core.inputFields target.appArg!
+  let params := pathParameters path
+  let mut descriptors := #[]
+  for (name, type) in fields do
+    unless params.contains name do
+      let some codec ← resolveQueryParam? type
+        | throwError "query parameter `{name}` in \"{path}\" binds {type}, which has no query codec"
+      descriptors := descriptors.push (← mkAppM ``QueryParam.describe #[toExpr name, codec])
+  goal.assign (← mkListLit (mkConst ``Contract.Http.QueryParameter) descriptors.toList)
+  return []
+
+open Lean Meta Elab Term in
+elab "path_param% " type:term : term => do
+  let type ← elabType type
+  let some codec ← resolvePathParam? type | throwError "{type} has no path codec"
+  return codec
 
 /-- `post "/path/:arg" f`: a read-write endpoint for the published function `f`. -/
 def post {α : Sort u} (path : String) (f : α) [published : PublishedOperation f .command A I O E]
@@ -152,6 +204,12 @@ def get {α : Sort u} (path : String) (f : α) [published : PublishedOperation f
     (_bound : PathParametersBound path I := by path_parameters) : Endpoint I E O :=
   Endpoint.get path published.operation
 
+/-- Opt into binding the read-only operation's remaining inputs from the query string. -/
+def getQuery {α : Sort u} (path : String) (f : α) [published : PublishedOperation f .query A I O E]
+    (_bound : PathParametersBound path I := by path_parameters)
+    (queryParams : QueryParameters path I := by query_parameters) : Endpoint I E O :=
+  Endpoint.getQuery path published.operation queryParams
+
 end LeanApi.Core
 
 namespace LeanApi.Core.Api
@@ -161,19 +219,17 @@ structure Entry where
   method : Method
   path : TSyntax `str
   function : Ident
+  bindsQuery : Bool := false
 
 private def parseEntry (stx : Syntax) : CommandElabM (Option Entry) := do
   match stx with
   | `($method:ident $path:str $f:ident) =>
     match method.getId with
-    | `post => return some ⟨.post, path, f⟩
-    | `get => return some ⟨.get, path, f⟩
+    | `post => return some ⟨.post, path, f, false⟩
+    | `get => return some ⟨.get, path, f, false⟩
+    | `getQuery => return some ⟨.get, path, f, true⟩
     | _ => return none
   | _ => return none
-
-/-- A path-bindable argument type: an entity reference (`Ref T`). -/
-private def pathBindable (type : Expr) : MetaM Bool := do
-  return (← whnfR type).isAppOfArity ``Ontology.EntityId 1
 
 /-- Publish one entry: derive the operation, check method and path, add `api.f`. -/
 def declareEntry (apiName : Lean.Name) (entry : Entry) : CommandElabM Lean.Name := do
@@ -194,8 +250,8 @@ def declareEntry (apiName : Lean.Name) (entry : Entry) : CommandElabM Lean.Name 
     | some p =>
       if p.actor then
         throwErrorAt entry.path "path parameter `:{parameter}` in \"{path}\" names the actor argument of `{f}`; the actor comes from the session"
-      unless ← liftTermElabM (pathBindable p.type) do
-        throwErrorAt entry.path "path parameter `:{parameter}` in \"{path}\" binds argument `{parameter} : {← liftTermElabM (ppExpr p.type)}` of `{f}`, which has no path codec (only `Ref T` arguments can come from the path)"
+      unless (← liftTermElabM (resolvePathParam? p.type)).isSome do
+        throwErrorAt entry.path "path parameter `:{parameter}` in \"{path}\" binds argument `{parameter} : {← liftTermElabM (ppExpr p.type)}` of `{f}`, which has no path codec"
   let constant := apiName ++ .mkSimple f.getString!
   if (← getEnv).contains constant then
     throwErrorAt entry.function "`{f.getString!}` is listed twice in `{apiName}`"
@@ -208,7 +264,10 @@ def declareEntry (apiName : Lean.Name) (entry : Entry) : CommandElabM Lean.Name 
   let builder := rootIdent (match entry.method with | .get => ``LeanApi.Core.Endpoint.get | .post => ``LeanApi.Core.Endpoint.post)
   let endpointType ← `(LeanApi.Core.Endpoint $inputIdent ($errorTerm) ($outputTerm))
   let pathLit : Term := quote path
-  let route ← `($builder $pathLit $opIdent)
+  let route ← if entry.bindsQuery then
+      `(LeanApi.Core.Endpoint.getQuery $pathLit $opIdent (by query_parameters))
+    else
+      `($builder $pathLit $opIdent)
   let parameters := pathParameters path
   if parameters.isEmpty then
     let constIdent := rootIdent constant
@@ -226,7 +285,8 @@ def declareEntry (apiName : Lean.Name) (entry : Entry) : CommandElabM Lean.Name 
     let paramIdent := mkIdent (.mkSimple parameter)
     let paramLit : Term := quote parameter
     binders := binders.push (← `(Lean.Parser.Term.bracketedBinderF| ($paramIdent : $typeTerm)))
-    body ← `(($body).bindPath $paramLit (Ontology.Wire.codec.encode $paramIdent))
+    body ← `(($body).bindPath $paramLit (Ontology.Wire.codec.encode $paramIdent)
+      (some ((path_param% $typeTerm).encodePath $paramIdent)))
   let constIdent := rootIdent constant
   elabCommand (← `(def $constIdent $binders* : $endpointType := $body))
   return unbound
@@ -237,7 +297,7 @@ def elabApi (mods : TSyntax ``Lean.Parser.Command.declModifiers) (name : Ident) 
   for elem in elems do
     match ← parseEntry elem with
     | some entry => entries := entries.push entry
-    | none => throwErrorAt elem "an `Api` lists endpoints `post \"/path\" f` or `get \"/path\" f`"
+    | none => throwErrorAt elem "an `Api` lists endpoints using `post`, `get`, or `getQuery`"
   let apiName := (← getCurrNamespace) ++ name.getId
   let mut seen : Array (Method × String) := #[]
   let mut constants := #[]

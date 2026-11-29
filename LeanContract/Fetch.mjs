@@ -38,18 +38,34 @@ export function decodeNat(value) {
 
 const identityKey = value => JSON.stringify([value.namespace, value.name, value.version]);
 
-// A route is either the milestone-1 RPC form (POST, literal path, Contract request envelope)
-// or an explicit route (DDD-LAPI-05): GET/POST, a `/x/:name` template whose parameters are
-// input fields, and a plain body holding the remaining input fields.
+const bodylessMethods = ['GET', 'HEAD', 'DELETE'];
+const bodyMethods = ['POST', 'PUT', 'PATCH'];
+
 function checkRoute(spec) {
-  const method = spec.method ?? 'POST', body = spec.body ?? 'envelope', params = spec.params ?? [];
-  if (!['GET', 'POST'].includes(method)) throw new TypeError('http.invalid_method');
+  const method = spec.method ?? 'POST', body = spec.body ?? 'envelope';
+  const params = spec.params ?? [], declaredQuery = spec.queryParams ?? [];
+  if (![...bodylessMethods, ...bodyMethods].includes(method)) throw new TypeError('http.invalid_method');
   if (!['envelope', 'plain'].includes(body)) throw new TypeError('http.invalid_body');
-  if (!Array.isArray(params) || params.some(name => typeof name !== 'string' || name === '')) throw new TypeError('http.invalid_params');
+  if (!Array.isArray(params) || params.some(name => typeof name !== 'string' || name === '') ||
+      new Set(params).size !== params.length) throw new TypeError('http.invalid_params');
   const segments = spec.path.split('/').slice(1).filter(part => part.startsWith(':')).map(part => part.slice(1));
   if (segments.length !== params.length || segments.some((name, index) => name !== params[index])) throw new TypeError('http.params_mismatch');
-  if ((method === 'GET' || params.length > 0) && body === 'envelope') throw new TypeError('http.envelope_requires_literal_post');
-  return { method, body, params };
+  if ((method !== 'POST' || params.length > 0) && body === 'envelope') throw new TypeError('http.envelope_requires_literal_post');
+
+  if (!Array.isArray(declaredQuery)) throw new TypeError('http.invalid_query_params');
+  const names = new Set(params);
+  const queryParams = declaredQuery.map(param => {
+    if (!param || typeof param.name !== 'string' || param.name.length === 0 ||
+        !param.name.isWellFormed() || typeof param.optional !== 'boolean' || names.has(param.name))
+      throw new TypeError('http.invalid_query_params');
+    const { name, optional, enumValues } = param;
+    names.add(name);
+    if (enumValues === undefined) return Object.freeze({ name, optional });
+    if (!Array.isArray(enumValues) || enumValues.some(value => typeof value !== 'string' || !value.isWellFormed()) ||
+        new Set(enumValues).size !== enumValues.length) throw new TypeError('http.invalid_query_enum');
+    return Object.freeze({ name, optional, enumValues: Object.freeze([...enumValues]) });
+  });
+  return { method, body, params: Object.freeze([...params]), queryParams: Object.freeze(queryParams) };
 }
 
 export function defineHttpOperation(spec) {
@@ -61,9 +77,12 @@ export function defineHttpOperation(spec) {
     throw new TypeError('http.invalid_literal_path');
   const route = checkRoute(spec);
   if (route.method === 'GET' && spec.kind !== 'query') throw new TypeError('http.get_requires_query');
+  if (route.method === 'HEAD' && spec.kind !== 'query') throw new TypeError('http.head_requires_query');
   for (const codec of ['encodeInput', 'decodeOutput']) {
     if (typeof spec[codec] !== 'function') throw new TypeError(`operation.missing_${codec}`);
   }
+  if (spec.decodeProgress !== undefined && (spec.kind !== 'command' || typeof spec.decodeProgress !== 'function'))
+    throw new TypeError('operation.invalid_progress_codec');
   if ((typeof spec.decodeError === 'function') !== (typeof spec.errorStatus === 'function'))
     throw new TypeError('operation.incomplete_error_policy');
   return Object.freeze({ ...spec, ...route, identity });
@@ -134,12 +153,37 @@ export function parseJson(text) {
     return value;
   });
 }
-const segment = value => {
-  if (typeof value === 'string') return value;
-  if (typeof value === 'number' && Number.isSafeInteger(value)) return String(value);
-  if (typeof value === 'bigint') return value.toString();
-  throw new CallFailure('decode', 'encode.path_segment', value);
-};
+function scalarText(value, code) {
+  if (typeof value === 'string' && value.isWellFormed()) return value;
+  if (typeof value === 'boolean' || typeof value === 'bigint' ||
+      (typeof value === 'number' && Number.isSafeInteger(value))) return String(value);
+  throw new CallFailure('decode', code);
+}
+
+function pathSegment(value) {
+  const text = scalarText(value, 'encode.path_segment');
+  if (text === '' || text === '.' || text === '..') throw new CallFailure('decode', 'encode.path_segment');
+  return encodeURIComponent(text).replace(/[!'()*]/g, char => '%' + char.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function queryString(params, fields, removeFields) {
+  const query = new URLSearchParams();
+  for (const { name, optional, enumValues } of params) {
+    let value = Object.hasOwn(fields, name) ? fields[name] : undefined;
+    if (removeFields) delete fields[name];
+    if (optional && value?.tag === 'some' && Object.hasOwn(value, 'value')) value = value.value;
+    if (value == null || (optional && value?.tag === 'none')) {
+      if (optional) continue;
+      throw new CallFailure('decode', 'encode.missing_query_parameter', name);
+    }
+    const text = scalarText(value, 'encode.query_parameter');
+    if (enumValues && !enumValues.includes(text)) throw new CallFailure('decode', 'encode.query_enum', name);
+    query.append(name, text);
+  }
+  query.sort();
+  const search = query.toString();
+  return search ? `?${search}` : '';
+}
 
 // Domain results remain values. Transport/authority/protocol failures are CallFailure.
 export function decodeHttpReply(operation, status, body) {
@@ -178,6 +222,74 @@ export function decodeHttpReply(operation, status, body) {
   protocol('response.unknown_envelope');
 }
 
+async function readCommandStream(operation, response, onProgress, signal) {
+  const protocol = (code, detail) => { throw new CallFailure('protocol', code, detail); };
+  const cancelled = () => new CallFailure('cancelled', 'request.cancelled');
+  if (response.status !== 200 || !response.body?.getReader) protocol('response.invalid_stream');
+  const reader = response.body.getReader();
+  const stop = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener('abort', stop, { once: true });
+  const decoder = new TextDecoder();
+  let buffer = '', event = '', data = [];
+  function frame() {
+    const kind = event, value = data.join('\n');
+    event = ''; data = [];
+    if (!['progress', 'result', 'error'].includes(kind) || value === '') return;
+    let payload;
+    try { payload = parseJson(value); }
+    catch (cause) { throw new CallFailure('decode', 'response.invalid_event_json', cause); }
+    if (kind === 'progress') {
+      onProgress(operation.decodeProgress(payload));
+      return;
+    }
+    wireObject(payload, ['status', 'body']);
+    const { status, body } = payload;
+    if (kind === 'result' ? status !== 200 : !Number.isInteger(status) || status < 400 || status > 599)
+      protocol('response.invalid_event_status', payload);
+    return decodeHttpReply(operation, status, body);
+  }
+  try {
+    for (;;) {
+      if (signal?.aborted) throw cancelled();
+      let chunk;
+      try { chunk = await reader.read(); }
+      catch (cause) {
+        if (signal?.aborted) throw cancelled();
+        throw new CallFailure('transport', 'response.stream_failed', cause);
+      }
+      if (signal?.aborted) throw cancelled();
+      buffer += chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
+      let start = 0;
+      while (start < buffer.length) {
+        const end = buffer.slice(start).search(/[\r\n]/);
+        if (end < 0) break;
+        const at = start + end;
+        if (!chunk.done && buffer[at] === '\r' && at + 1 === buffer.length) break;
+        const line = buffer.slice(start, at);
+        start = at + (buffer[at] === '\r' && buffer[at + 1] === '\n' ? 2 : 1);
+        if (line === '') {
+          const terminal = frame();
+          if (signal?.aborted) throw cancelled();
+          if (terminal !== undefined) return terminal;
+        } else if (!line.startsWith(':')) {
+          const colon = line.indexOf(':');
+          const field = colon < 0 ? line : line.slice(0, colon);
+          let value = colon < 0 ? '' : line.slice(colon + 1);
+          if (value.startsWith(' ')) value = value.slice(1);
+          if (field === 'event') event = value;
+          if (field === 'data') data.push(value);
+        }
+      }
+      buffer = buffer.slice(start);
+      if (chunk.done) protocol('response.missing_terminal_event');
+    }
+  } finally {
+    signal?.removeEventListener('abort', stop);
+    stop();
+    reader.releaseLock();
+  }
+}
+
 export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = globalThis.fetch } = {}) {
   if (typeof fetchImpl !== 'function') throw new TypeError('fetch implementation required');
   if (baseURL !== '') {
@@ -195,7 +307,7 @@ export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = 
     registry.set(key, operation); paths.add(route);
   }
   return Object.freeze({
-    async call(identity, input, { signal } = {}) {
+    async call(identity, input, { signal, onProgress } = {}) {
       checkedIdentity(identity);
       const operation = registry.get(identityKey(identity));
       if (!operation) {
@@ -207,22 +319,30 @@ export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = 
         throw new CallFailure('protocol', 'operation.not_found');
       }
       const wire = operation.encodeInput(input);
-      let url = `${baseURL}${operation.path}`, init;
-      if (operation.body === 'envelope') {
-        init = { method: 'POST', headers: { 'content-type': 'application/json' },
-          body: stringify({ operation: operation.identity, kind: operation.kind, input: wire }) };
-      } else {
-        // Path parameters are input fields; the rest of the input record is the plain body.
-        const fields = wire && typeof wire === 'object' && !Array.isArray(wire) ? { ...wire } : null;
-        if (operation.params.length > 0 && fields === null) throw new CallFailure('decode', 'encode.path_fields', wire);
-        url = `${baseURL}${operation.path.split('/').map(part => {
-          if (!part.startsWith(':')) return part;
-          const value = fields[part.slice(1)];
-          delete fields[part.slice(1)];
-          return encodeURIComponent(segment(value));
-        }).join('/')}`;
-        init = operation.method === 'GET' ? { method: 'GET' }
-          : { method: 'POST', headers: { 'content-type': 'application/json' }, body: stringify(fields ?? wire) };
+      const fields = wire && typeof wire === 'object' && !Array.isArray(wire) ? { ...wire } : null;
+      if (operation.params.length > 0 && fields === null) throw new CallFailure('decode', 'encode.path_fields');
+      if (operation.queryParams.length > 0 && fields === null) throw new CallFailure('decode', 'encode.query_fields');
+      const path = operation.path.split('/').map(part => {
+        if (!part.startsWith(':')) return part;
+        const name = part.slice(1);
+        const value = Object.hasOwn(fields, name) ? fields[name] : undefined;
+        delete fields[name];
+        return pathSegment(value);
+      }).join('/');
+      const search = queryString(operation.queryParams, fields, operation.body === 'plain');
+      const url = `${baseURL}${path}${search}`;
+      const init = { method: operation.method };
+      if (bodyMethods.includes(operation.method)) {
+        init.headers = { 'content-type': 'application/json' };
+        init.body = operation.body === 'envelope'
+          ? stringify({ operation: operation.identity, kind: operation.kind, input: wire })
+          : stringify(fields ?? wire);
+      }
+      const wantsProgress = onProgress !== undefined;
+      if (wantsProgress) {
+        if (typeof onProgress !== 'function' || !operation.decodeProgress)
+          throw new CallFailure('protocol', 'operation.progress_unavailable');
+        init.headers = { ...init.headers, accept: 'text/event-stream, application/json' };
       }
       let response;
       try {
@@ -231,8 +351,22 @@ export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = 
         throw new CallFailure(signal?.aborted ? 'cancelled' : 'transport',
           signal?.aborted ? 'request.cancelled' : 'request.failed', cause);
       }
+      const media = response.headers?.get?.('content-type')?.split(';')[0].trim().toLowerCase();
+      if (media === 'text/event-stream') {
+        if (!wantsProgress) {
+          void response.body?.cancel().catch(() => {});
+          throw new CallFailure('protocol', 'response.unexpected_stream');
+        }
+        return readCommandStream(operation, response, onProgress, signal);
+      }
       let body;
-      try { body = typeof response.text === 'function' ? parseJson(await response.text()) : await response.json(); }
+      try {
+        if (typeof response.text === 'function') {
+          const text = await response.text();
+          body = operation.method === 'HEAD' && text === '' && response.status >= 200 && response.status <= 299
+            ? { ok: null } : parseJson(text);
+        } else body = await response.json();
+      }
       catch (cause) {
         throw new CallFailure(signal?.aborted ? 'cancelled' : 'decode',
           signal?.aborted ? 'request.cancelled' : 'response.invalid_json', cause);

@@ -1,4 +1,6 @@
 import LeanApi.Http.DbEndpoint
+import LeanApi.Http.Cache
+import LeanApi.Http.Invalidation
 import LeanContract.Http
 import LeanContract.Generate
 import LeanContract.Envelope
@@ -8,6 +10,11 @@ Only explicit, typed publications enter this adapter. Native lowering is trusted
 request codecs never receive actor, transaction scope, or the environment. -/
 namespace LeanApi.Native
 open Lean LeanDb Ontology Contract
+
+/-- Backend capabilities provided once by the application when mounting its HTTP routes. -/
+structure HttpOptions where
+  revisions : Option LeanApi.Http.RevisionSource := none
+  invalidations : Option LeanApi.Http.InvalidationEvents := none
 
 private def privateReply (r : Res) : Res :=
   r.setHeader "cache-control" "private, no-store"
@@ -111,7 +118,7 @@ def resultReply (codecs : Contract.Http.Codecs) (operation : Operation kind Inpu
 /-! ## Route bindings
 
 An operation is published at an explicit `(method, path template, operation)` entry. A
-`:name` segment binds the input field `name`; the remaining fields come from the body. -/
+`:name` segment binds its input field. Other fields come from the body or a declared query parameter. -/
 
 
 /-- One `:name` path segment bound to the input field `name`, through that field's
@@ -119,6 +126,11 @@ typed path codec and its canonical Wire encoding. -/
 structure PathField where
   name : String
   decode : String → Validation Json
+
+/-- A query string field and its typed decoder to canonical input wire JSON. -/
+structure QueryFieldBinding where
+  parameter : Contract.Http.QueryParameter
+  decode : Option String → Except String Json
 
 structure RouteBinding where
   method : LeanApi.Method := .post
@@ -128,6 +140,7 @@ structure RouteBinding where
   fields : List PathField := []
   format : BodyFormat := .plain
   maxBodyBytes : Option Nat := some 16384
+  queryFields : List QueryFieldBinding := []
 
 inductive TemplateSegment where
   | literal (text : String)
@@ -176,6 +189,9 @@ def rpc (http : LeanApi.Publication.HttpBinding) : RouteBinding :=
 
 def params (binding : RouteBinding) : List String := routeTemplateParams binding.path
 
+def queryParams (binding : RouteBinding) : List Contract.Http.QueryParameter :=
+  binding.queryFields.map (·.parameter)
+
 /-- The core router spells parameters `{name}`. -/
 def routerTemplate (binding : RouteBinding) : String :=
   match parseRouteTemplate binding.path with
@@ -189,7 +205,7 @@ def routerTemplate (binding : RouteBinding) : String :=
 path carrying the request envelope. -/
 def portable? (binding : RouteBinding) : Option LeanApi.Publication.HttpBinding :=
   if binding.method == .post && binding.format == .envelope && binding.fields.isEmpty &&
-      binding.params.isEmpty then
+      binding.params.isEmpty && binding.queryFields.isEmpty then
     some { path := binding.path, maxBodyBytes := binding.maxBodyBytes }
   else none
 
@@ -199,10 +215,12 @@ def methodName (binding : RouteBinding) : String := toString binding.method
 def toJson (binding : RouteBinding) : Json :=
   match binding.portable? with
   | some http => http.toJson
-  | none => .mkObj [("path", .str binding.path), ("method", .str binding.methodName),
+  | none => .mkObj <| [("path", .str binding.path), ("method", .str binding.methodName),
       ("maxBodyBytes", match binding.maxBodyBytes with | some cap => Lean.toJson cap | none => .null),
       ("params", .arr (binding.params.map Json.str).toArray),
-      ("body", .str (match binding.format with | .envelope => "envelope" | .plain => "plain"))]
+      ("body", .str (match binding.format with | .envelope => "envelope" | .plain => "plain"))] ++
+      (if binding.queryFields.isEmpty then [] else
+        [("queryParams", .arr (binding.queryParams.map Contract.Http.QueryParameter.toJson).toArray)])
 
 private def recordFields : WireSchema → Option (List String)
   | .named _ _ body => recordFields body
@@ -223,11 +241,17 @@ def validate (binding : RouteBinding) (writes : Bool) (input : WireSchema) : Val
     unless fields.contains name do
       Validation.fail "http.path_parameter_unbound" [] [("path", binding.path), ("parameter", name)]
   match binding.method with
-  | .post => pure ()
+  | .post =>
+    unless binding.queryFields.isEmpty do
+      Validation.fail "http.query_requires_get" [] [("path", binding.path)]
   | .get =>
     if writes then Validation.fail "http.get_requires_query" [] [("path", binding.path)]
-    if binding.format != .plain || fields.any (!params.contains ·) then
-      Validation.fail "http.get_reads_path_only" [] [("path", binding.path)]
+    let queryNames := binding.queryParams.map (·.name)
+    let remaining := fields.filter (!params.contains ·)
+    if binding.format != .plain || queryNames.eraseDups.length != queryNames.length ||
+        queryNames.any (!remaining.contains ·) || remaining.any (!queryNames.contains ·) then
+      let code := if binding.queryFields.isEmpty then "http.get_reads_path_only" else "http.get_input_fields_mismatch"
+      Validation.fail code [] [("path", binding.path)]
   | _ => Validation.fail "http.unsupported_method" [] [("path", binding.path)]
   if let some limit := binding.maxBodyBytes then
     if limit == 0 || limit > 2^32 then Validation.fail "http.invalid_body_limit" [] [("path", binding.path)]
@@ -284,12 +308,36 @@ private def bindPath (codecs : Contract.Http.Codecs) (binding : RouteBinding) (r
     value := value.setObjVal! field.name encoded
   return value
 
-private def inputFromRequest (codecs : Contract.Http.Codecs) (binding : RouteBinding)
+private def bindQuery (codecs : Contract.Http.Codecs) (binding : RouteBinding) (req : Req)
+    (input : Json) : Except Res Json := do
+  if binding.queryFields.isEmpty then return input
+  let fail := badRequest binding.format codecs
+  if req.queryMalformed then throw (fail "request.malformed_query")
+  let .obj _ := input | throw (fail "request.expected_object")
+  let names := binding.queryParams.map (·.name)
+  if req.query.any (fun (name, _) => !names.contains name) then
+    throw (fail "request.unknown_query_parameter")
+  let mut value := input
+  for field in binding.queryFields do
+    let name := field.parameter.name
+    let text ← match req.queryAll name with
+      | [] =>
+        unless field.parameter.optional do throw (fail "request.missing_query_parameter")
+        pure none
+      | [text] => pure (some text)
+      | _ => throw (fail "request.duplicate_query_parameter")
+    let encoded ← (field.decode text).mapError (fun _ => fail "request.invalid_query_parameter")
+    value := value.setObjVal! name encoded
+  return value
+
+/-- Read and combine the declared path, query and body bindings, then decode the operation input. -/
+def inputFromRequest (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : Operation kind Input Output Error) (req : Req) : Except Res Input := do
   let raw ← match binding.format with
     | .envelope => envelopeInput codecs operation req
     | .plain => plainInput codecs binding.method operation req
   let value ← bindPath codecs binding req raw
+  let value ← bindQuery codecs binding req value
   operation.inputCodec.decode value |>.mapError
     (fun errors => failureReply binding.format codecs (.decode errors : CallError Empty))
 
@@ -304,7 +352,10 @@ structure Published (s : Type) [IsSchema s] where
   route : RouteBinding
   /-- Preparation in continuation form: Read/Txn live in Type 1 and cannot be
   returned inside Type-0 IO. The continuation admits the prepared native program. -/
-  runWith : Req → ((Env → DbProg s effect) → IO (Except DbFault Res)) → IO (Except DbFault Res)
+  runWith : Req → ((Env → DbProg s effect) → IO (Except DbFault Res)) →
+    (revisions : Option LeanApi.Http.RevisionSource := none) → IO (Except DbFault Res)
+  cachePolicy : LeanApi.Core.CachePolicy := .privateNoStore
+  progressSchema : Option WireSchema := none
 
 /-- Native response metadata, excluded from public operation codecs. Applied only
 after the transaction commits; aborted authentication must never issue cookies. -/
@@ -335,9 +386,32 @@ def queryAt (codecs : Contract.Http.Codecs) (operation : Operation .query Input 
     (status : Error → Nat) (binding : RouteBinding)
     (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
   ⟨⟨operation.describe, binding.publicHttp, metadata⟩, Contract.Http.ErrorStatus.ofOperation operation status, .reads,
-    binding, fun req run => run fun env => match inputFromRequest codecs binding operation req with
+    binding, fun req run _ => run fun env => match inputFromRequest codecs binding operation req with
       | .error response => pure response
-      | .ok input => resultReplyAt binding.format codecs operation status <$> handler env req input⟩
+      | .ok input => resultReplyAt binding.format codecs operation status <$> handler env req input,
+    .privateNoStore, none⟩
+
+/-- Public cache opt-in requires an anonymous query. Its handler cannot inspect
+cookies, headers, or the raw request. Every entity that governs its result must be
+listed, and results that depend on time or external state need a private policy. -/
+def cachedQueryAt (codecs : Contract.Http.Codecs)
+    (operation : LeanApi.Core.Operation .query (fun _ => Unit) Input Output Error)
+    (handler : Env → Input → Read s (CallResult Output Error))
+    (status : Error → Nat) (binding : RouteBinding) (policy : LeanApi.Core.CachePolicy)
+    (readEntities : List String) (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
+  { publicInfo := ⟨operation.contract.describe, binding.publicHttp, metadata⟩
+    errorStatus := Contract.Http.ErrorStatus.ofOperation operation.contract status
+    effect := .reads
+    route := binding
+    cachePolicy := policy
+    runWith := fun req run revisions => do
+      match inputFromRequest codecs binding operation.contract req with
+      | .error response => return .ok response
+      | .ok input =>
+        let project := run fun env => resultReplyAt binding.format codecs operation.contract status <$> handler env input
+        if binding.method != .get || (req.method != .get && req.method != .head) then return ← project
+        return ← LeanApi.Http.cacheQuery policy revisions operation.contract.identity
+          (operation.contract.inputCodec.encode input) readEntities req project }
 
 /-- Trusted native query lowering. Reads cannot construct a transaction or write. -/
 def query (codecs : Contract.Http.Codecs) (operation : Operation .query Input Output Error)
@@ -353,11 +427,12 @@ def commandAt (codecs : Contract.Http.Codecs) (operation : Operation .command In
     (status : Error → Nat) (binding : RouteBinding)
     (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
   ⟨⟨operation.describe, binding.publicHttp, metadata⟩, Contract.Http.ErrorStatus.ofOperation operation status, .writes,
-    binding, fun req run => run fun env => match inputFromRequest codecs binding operation req with
+    binding, fun req run _ => run fun env => match inputFromRequest codecs binding operation req with
       | .error response => .pure response
       | .ok input => .bind
           (Txn.mapErr (fun error => resultReplyAt binding.format codecs operation status (.error error)) (handler env req input))
-          (fun output => .pure (resultReplyAt binding.format codecs operation status (.ok output)))⟩
+          (fun output => .pure (resultReplyAt binding.format codecs operation status (.ok output))),
+    .privateNoStore, none⟩
 
 /-- Trusted rank-2 command lowering. Any typed failure aborts every write. Actor/profile
 resolution belongs in this program, after the transaction's environment is sampled. -/
@@ -386,7 +461,7 @@ def preparedCommandAt (codecs : Contract.Http.Codecs)
     errorStatus := Contract.Http.ErrorStatus.ofOperation operation status,
     effect := .writes,
     route := binding,
-    runWith := fun req run => do
+    runWith := fun req run _ => do
       match inputFromRequest codecs binding operation req with
       | .error response => return .ok response
       | .ok input =>
@@ -406,6 +481,60 @@ def preparedCommandAt (codecs : Contract.Http.Codecs)
                   | some edit, .plain => privateReply (Res.json
                       (.mkObj [("ok", edit (operation.outputCodec.encode output))]))
                 .pure (edits.apply reply))) }
+
+/-- A command with typed progress during preparation, before writer admission.
+Authorize request-dependent preparation before emitting progress. The final transaction
+must still resolve live authority and abort on typed failures. Terminal frames carry
+the buffered reply's status and body so clients use the same result and error codecs. -/
+def commandWithProgressAt (codecs : Contract.Http.Codecs)
+    (operation : Operation .command Input Output Error) (Progress : Type) [Wire Progress]
+    (prepare : Req → Input → LeanApi.Core.ProgressReporter Progress → IO (CallResult Prepared Error))
+    (handler : Env → Req → Input → Prepared → {Scope : Type} → Txn Scope s (CallError Error) Output)
+    (status : Error → Nat) (binding : RouteBinding)
+    (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
+  let progressCodec := Wire.codec (α := Progress)
+  let buffered := preparedCommandAt codecs operation
+    (fun req input => prepare req input ⟨fun _ => pure true, pure false⟩)
+    (fun env req input prepared => (fun output => (output, {})) <$> handler env req input prepared)
+    status binding metadata
+  let vary := fun (response : Res) => response.addHeader "vary" "Accept"
+  { buffered with
+    progressSchema := some progressCodec.schema
+    runWith := fun req run revisions => do
+      unless LeanApi.Http.acceptsSse req do
+        return (← buffered.runWith req run revisions).map vary
+      match inputFromRequest codecs binding operation req with
+      | .error response => return .ok (vary response)
+      | .ok input =>
+        let respond := resultReplyAt binding.format codecs operation status
+        let terminal (response : Res) : LeanApi.Http.SseEvent :=
+          .json (if response.status == 200 then "result" else "error") <| Json.mkObj [
+            ("status", Lean.toJson response.status),
+            ("body", (Json.parse response.bodyText).toOption.getD .null)]
+        return .ok <| vary <| Res.sse fun writer => do
+          let reporter : LeanApi.Core.ProgressReporter Progress :=
+            ⟨fun progress => writer.send (.json "progress" (progressCodec.encode progress)), writer.isClosed⟩
+          let response ← try
+            match ← prepare req input reporter with
+            | .error error => pure (respond (.error error))
+            | .ok prepared =>
+              if ← writer.isClosed then pure (Res.empty 409) else
+              match ← run (fun env {Scope} => do
+                let result ← Txn.mapErr (fun error => respond (.error error)) (handler env req input prepared (Scope := Scope))
+                pure (respond (.ok result))) with
+              | .error fault => pure (databaseReplyAt binding.format fault)
+              | .ok response => pure response
+          catch _ => pure (failureReply binding.format codecs
+            (.protocol ⟨"infrastructure.unavailable", some 500, ""⟩ : CallError Empty))
+          discard <| writer.send (terminal response) }
+
+def commandWithProgress (codecs : Contract.Http.Codecs)
+    (operation : Operation .command Input Output Error) (Progress : Type) [Wire Progress]
+    (prepare : Req → Input → LeanApi.Core.ProgressReporter Progress → IO (CallResult Prepared Error))
+    (handler : Env → Req → Input → Prepared → {Scope : Type} → Txn Scope s (CallError Error) Output)
+    (status : Error → Nat) (http : LeanApi.Publication.HttpBinding)
+    (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
+  commandWithProgressAt codecs operation Progress prepare handler status (RouteBinding.rpc http) metadata
 
 def preparedCommand (codecs : Contract.Http.Codecs)
     (operation : Operation .command Input Output Error)
@@ -427,13 +556,14 @@ abbrev Executor (s : Type) [IsSchema s] :=
   DbProg.EnvExecutor s
 
 def toRoute (publication : Published s) (dc : DbConns) (fresh : IO Env := Env.fresh)
-    (execute : Executor s := DbProg.execWithEnv) : LeanApi.Route where
+    (execute : Executor s := DbProg.execWithEnv)
+    (revisions : Option LeanApi.Http.RevisionSource := none) : LeanApi.Route where
   method := publication.route.method
   template := publication.route.routerTemplate
   bodyLimit := publication.route.maxBodyBytes.getD (1024 * 1024)
   name := some s!"{publication.publicInfo.operation.identity.namespaceName}.{publication.publicInfo.operation.identity.name}"
   handler req := do
-    match ← publication.runWith req (fun program => execute dc fresh program) with
+    match ← publication.runWith req (fun program => execute dc fresh program) revisions with
     | .ok response => return response
     | .error fault => return databaseReplyAt publication.route.format fault
 
@@ -450,7 +580,7 @@ variable {s : Type} [IsSchema s]
 /-- Exactly the listed publications are routable. Each binding is validated against its
 operation's input schema and effect; no two entries may share an identity or a route. -/
 def create (publications : List (Published s)) : Validation (Application s) :=
-  go publications [] [(.get, "/api/manifest")]
+  go publications [] [(.get, "/api/manifest"), (.get, "/_lean/events")]
 where
   go : List (Published s) → List OperationId → List (LeanApi.Method × String) → Validation (Application s)
     | [], _, _ => .ok ⟨publications⟩
@@ -465,6 +595,8 @@ where
         let route := (publication.route.method, publication.route.routerTemplate)
         if identities.contains info.operation.identity then Validation.fail "operation.duplicate_identity"
         else if !(LeanApi.routeErrors (route :: routes)).isEmpty then Validation.fail "http.duplicate_path"
+        else if publication.cachePolicy != .privateNoStore && publication.route.method != .get then
+          Validation.fail "http.public_cache_requires_get"
         else if info.http.rateLimit.isSome then Validation.fail "http.unsupported_rate_limit"
         else go rest (info.operation.identity :: identities) (route :: routes)
 
@@ -477,31 +609,46 @@ plain body) keeps its method, template and path parameters; portable routes keep
 exact milestone 1 bytes of `PublicOperation.manifest`. -/
 def manifestJson (app : Application s) : Json :=
   .mkObj [("operations", .arr (app.publications.map fun publication =>
-    publication.publicInfo.toJson.setObjVal! "http" publication.route.toJson).toArray)]
+    let json := publication.publicInfo.toJson.setObjVal! "http" publication.route.toJson
+    match publication.progressSchema with
+    | none => json
+    | some schema => json.setObjVal! "progress" schema.toJson).toArray)]
 
 def routes (app : Application s) (dc : DbConns) (fresh : IO Env := Env.fresh)
-    (execute : Published.Executor s := DbProg.execWithEnv) : List LeanApi.Route :=
+    (execute : Published.Executor s := DbProg.execWithEnv) (http : HttpOptions := {}) : List LeanApi.Route :=
+  let events := http.invalidations.toList.map LeanApi.Http.InvalidationEvents.route
   { method := .get, template := "/api/manifest", handler := fun _ =>
       pure (privateReply (Res.json app.manifestJson)) } ::
-  app.publications.map (fun p => p.toRoute dc fresh execute)
+  app.publications.map (fun p => p.toRoute dc fresh execute http.revisions) ++ events
 
 def service (app : Application s) (dc : DbConns) (stack : Stack := {})
-    (fresh : IO Env := Env.fresh) (execute : Published.Executor s := DbProg.execWithEnv) : Service :=
-  { Service.ofRouter (Router.build! (app.routes dc fresh execute)) stack with
+    (fresh : IO Env := Env.fresh) (execute : Published.Executor s := DbProg.execWithEnv)
+    (http : HttpOptions := {}) : Service :=
+  { Service.ofRouter (Router.build! (app.routes dc fresh execute http)) stack with
     bodyTooLarge := fun _ _ => privateReply
       (Res.json (Contract.Http.protocolResponse "request.body_too_large") 413)
     errorResponse := fun _ => privateReply
       (Res.json (Contract.Http.protocolResponse "infrastructure.unavailable") 500)
     logErrors := false }
 
-/-- The generated browser client speaks the literal POST envelope only. Refuse to emit a
-client whose manifest would disagree with the served routes. -/
+/-- Generate the operations and their progress codecs from the served application. -/
 def emitClient (app : Application s) (codecs : Contract.Http.Codecs) (out : System.FilePath)
     (runtime : String := "../../engine/LeanContract") : IO Unit := do
-  if let some route := app.bindings.find? (·.portable?.isNone) then
-    throw (IO.userError s!"generated client: {route.methodName} {route.path} needs a client that \
-      supports path templates, GET and plain bodies")
+  let progressSchemas := app.publications.filterMap fun publication =>
+    publication.progressSchema.map fun schema => (publication.publicInfo.operation.identity, schema)
+  let routes := app.publications.filterMap fun publication =>
+    let route := publication.route
+    if route.portable?.isSome then none else
+      some ({
+        identity := publication.publicInfo.operation.identity
+        method := route.methodName
+        path := route.path
+        params := route.params
+        body := match route.format with | .plain => "plain" | .envelope => "envelope"
+      } : Contract.Generate.ClientRoute)
   Contract.Generate.emitClient app.manifest codecs (app.publications.map (·.errorStatus)) out runtime
+    (routes := routes) (manifestOverride := if routes.isEmpty && progressSchemas.isEmpty then none else some app.manifestJson)
+    (progressSchemas := progressSchemas)
 
 end Application
 end LeanApi.Native

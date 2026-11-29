@@ -3,6 +3,8 @@
   bodies. Path segments are decoded by `Std.Http` after the path is split,
   so an encoded `/` (`%2F`) stays inside its segment.
 -/
+import LeanContract.Route
+
 namespace LeanApi.Url
 
 private def hexVal (c : Char) : Option Nat :=
@@ -26,20 +28,7 @@ def percentDecode (s : String) (plusSpace : Bool := false) : Option String := do
   let bytes ← go s.toList ByteArray.empty
   String.fromUTF8? bytes
 
-private def unreserved (c : Char) : Bool :=
-  c.isAlphanum || c == '-' || c == '.' || c == '_' || c == '~'
-
-private def hexDigit (n : Nat) : Char :=
-  if n < 10 then Char.ofNat ('0'.toNat + n) else Char.ofNat ('A'.toNat + n - 10)
-
-/-- Percent-encode everything outside the RFC 3986 unreserved set. -/
-def percentEncode (s : String) : String := Id.run do
-  let mut out := ""
-  for b in s.toUTF8.toList do
-    let c := Char.ofNat b.toNat
-    if b.toNat < 128 && unreserved c then out := out.push c
-    else out := out.push '%' |>.push (hexDigit (b.toNat / 16)) |>.push (hexDigit (b.toNat % 16))
-  return out
+abbrev percentEncode := Contract.Http.percentEncode
 
 /-- Parse `a=1&b=two` (form encoding: `+` is a space). Pairs whose key or
     value fail to decode make the whole parse fail. -/

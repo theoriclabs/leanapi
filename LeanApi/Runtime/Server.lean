@@ -50,7 +50,7 @@ def decodeHead (line : Request.Head) (remote : Option String) : Except Res Req :
     | throw (Problem.badRequest "path is not valid percent-encoded UTF-8").toRes
   if segs.any (·.isEmpty) then
     throw (Problem.badRequest "empty path segment").toRes
-  let query := line.uri.query.toArray.toList.filterMap fun (k, v) => do
+  let query := line.uri.query.toArray.toList.map fun (k, v) => do
     let k ← Url.percentDecode (toString k) true
     let v ← match v with
       | some e => Url.percentDecode (toString e) true
@@ -58,7 +58,8 @@ def decodeHead (line : Request.Head) (remote : Option String) : Except Res Req :
     return (k, v)
   let headers := line.headers.toList.map fun (k, v) => (k.value, v.value)
   return { method := m, path := segs, target := toString line.uri, trailingSlash := trailing,
-           query, headers, remoteAddr := remote }
+           query := query.filterMap id, queryMalformed := query.any Option.isNone,
+           headers, remoteAddr := remote }
 
 /-- Read at most `limit` bytes; `none` if the body is longer. -/
 partial def readLimited (stream : Body.Stream) (limit : Nat) : ContextAsync (Option ByteArray) := do
@@ -103,14 +104,16 @@ def Service.handler (svc : Service) (log : String → IO Unit := IO.eprintln) :
           if svc.logErrors then
             log s!"\{\"event\":\"error\",\"error\":{Lean.Json.str (toString e) |>.compress}}"
           pure (svc.errorResponse req)
-  res.toStd
+  let res := if request.line.method == .head then { res with stream := none } else res
+  res.toStd (some (← ContextAsync.getContext))
 
 structure ServeConfig where
   host : String := "127.0.0.1"
   port : UInt16 := 8080
   /-- Transport settings. `maxConnections` (default 1024) caps open
-      connections; past it, new ones wait in the listen backlog. -/
-  http : Std.Http.Config := { generateDate := true }
+      connections; past it, new ones wait in the listen backlog. For long-lived SSE,
+      the lingering timeout must exceed the 15-second heartbeat. -/
+  http : Std.Http.Config := { generateDate := true, lingeringTimeout := 20000 }
   /-- Connections the kernel queues before `accept`. The OS may cap it:
       macOS at `kern.ipc.somaxconn` (128 by default), where a burst beyond
       `maxConnections` plus the backlog fails to connect. -/

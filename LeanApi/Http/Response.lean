@@ -1,21 +1,27 @@
 /-
   Responses. A `Res` is plain data: status, header list, and a buffered
-  body. It becomes a `Std.Http.Response` only at the transport edge
+  body or a stream. It becomes a `Std.Http.Response` only at the transport edge
   (`Res.toStd`), so handlers, middleware, and the reference model can all
   compare and reason about responses as values.
 -/
-import Std.Http
-import Lean.Data.Json
+import LeanApi.Http.Stream
 
 namespace LeanApi
 
 open Std.Http Lean
+
+/-- Body selected at the transport boundary. -/
+inductive ResponseBody where
+  | bytes (data : ByteArray)
+  | sse (stream : Http.SseStream)
 
 /-- A response as a value. Header names are stored lowercase. -/
 structure Res where
   status : Nat := 200
   headers : List (String × String) := []
   body : ByteArray := .empty
+  /-- Streaming responses keep the existing buffered body projection empty. -/
+  stream : Option Http.SseStream := none
 
 instance : Inhabited Res := ⟨{}⟩
 
@@ -43,6 +49,16 @@ def eraseHeader (r : Res) (name : String) : Res :=
   { r with headers := r.headers.filter (·.1 != n) }
 
 def withStatus (r : Res) (s : Nat) : Res := { r with status := s }
+
+def responseBody (r : Res) : ResponseBody :=
+  match r.stream with
+  | some stream => .sse stream
+  | none => .bytes r.body
+
+def sse (stream : Http.SseStream) : Res :=
+  { headers := [("content-type", "text/event-stream"), ("cache-control", "no-cache"),
+      ("connection", "keep-alive"), ("x-accel-buffering", "no")]
+    stream := some stream }
 
 def bodyText (r : Res) : String := String.fromUTF8? r.body |>.getD ""
 
@@ -192,12 +208,18 @@ def statusOf (n : Nat) : Status :=
 
 /-- Convert to the transport's response. Invalid header names or values are
     dropped rather than sent (the transport would reject them anyway). -/
-def Res.toStd (r : Res) : Std.Async.Async (Response Body.Any) := do
+def Res.toStd (r : Res) (context : Option Std.CancellationContext := none)
+    (heartbeatMs : Nat := 15000) : Std.Async.Async (Response Body.Any) := do
   let headers := r.headers.foldl (init := Headers.empty) fun acc (k, v) =>
     match Header.Name.ofString? k, Header.Value.ofString? v with
     | some n, some val => acc.insert n val
     | _, _ => acc
-  let resp ← (Response.new.status (statusOf r.status) |>.headers headers).fromBytes r.body
-  return { line := resp.line, body := Body.Any.ofBody resp.body, extensions := resp.extensions }
+  let response := Response.new.status (statusOf r.status) |>.headers headers
+  match r.responseBody with
+  | .bytes bytes =>
+    let resp ← response.fromBytes bytes
+    return { line := resp.line, body := Body.Any.ofBody resp.body, extensions := resp.extensions }
+  | .sse produce =>
+    return response.body (← produce.toStd context heartbeatMs)
 
 end LeanApi

@@ -24,9 +24,12 @@ run build lake build LeanApi LeanContract LeanApiCore TestsCore TestsNative \
 run leanapi_tests .lake/build/bin/leanapi_tests
 run core_tests .lake/build/bin/leanapi_core_tests
 run rejections python3 scripts/check_core_fixtures.py
-for check in contract prepared kdf read command routes post; do
+run typed_query_client lake env lean --run TestsNative/QueryBinding.lean .lake/typed-query-fixture
+run typed_query_fetch node scripts/check_query_bindings.mjs .lake/typed-query-fixture
+for check in http contract prepared kdf read command routes post; do
   run "native_$check" .lake/build/bin/leanapi_native_checks "$check"
 done
+run http_fetch node scripts/ddd_http_fetch.mjs
 run counter_acceptance node scripts/ddd_counter_acceptance.mjs
 run shop_acceptance node scripts/ddd_shop_acceptance.mjs
 run library_acceptance node scripts/ddd_library_acceptance.mjs --save docs/ddd-m2-library-transcript.txt

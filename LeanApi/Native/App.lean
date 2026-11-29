@@ -72,6 +72,8 @@ structure NativeApp (s Profile : Type) [IsSchema s] [LeanDb.Model.Entity Profile
   migrations : List LeanDb.SchemaMigration := []
   /-- Extra GET routes (LeanReact's pages and assets); see `PageRoute`. -/
   pages : Context s Profile → List PageRoute := fun _ => []
+  /-- The host owns any shared listener supplied here. -/
+  http : Context s Profile → HttpOptions := fun _ => {}
 
 def describeAt (binding : RouteBinding) (operation : LeanApi.Core.Operation k Actor I O E) :
     LeanApi.Publication.PublicOperation × Contract.Http.ErrorStatus × RouteBinding :=
@@ -90,7 +92,7 @@ def emitRouteClient (descriptions : List (LeanApi.Publication.PublicOperation ×
   let codecs ← contractCodecs
   let routes := descriptions.map fun (operation, _, route) =>
     ({ identity := operation.operation.identity, method := route.methodName, path := route.path,
-       params := route.params, body := match route.format with | .plain => "plain" | .envelope => "envelope" } :
+       params := route.params, queryParams := route.queryParams, body := match route.format with | .plain => "plain" | .envelope => "envelope" } :
       Contract.Generate.ClientRoute)
   let manifest : Lean.Json := .mkObj [("operations", .arr (descriptions.map fun (operation, _, route) =>
     operation.toJson.setObjVal! "http" route.toJson).toArray)]
@@ -160,7 +162,9 @@ def withPages (api : List Route) (pages : List PageRoute) : List Route :=
   let pageRoutes := pages.map fun page =>
     match api.find? (fun r => r.method == .get && shape r.template == shape (template page)) with
     | some endpoint =>
-      let negotiated : App := fun req => if acceptsHtml req then page.handler req else endpoint.handler req
+      let negotiated : App := fun req => do
+        let response ← if acceptsHtml req then page.handler req else endpoint.handler req
+        return response.addHeader "vary" "Accept"
       { endpoint with handler := negotiated }
     | none => Route.get (template page) page.handler
   let api := api.filter fun r => !(r.method == .get && pages.any (fun page => shape (template page) == shape r.template))
@@ -169,7 +173,7 @@ def withPages (api : List Route) (pages : List PageRoute) : List Route :=
 def NativeApp.service {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
     (app : NativeApp s Profile) (context : Context s Profile) (codecs : Contract.Http.Codecs)
     (publication : Application s) : Service :=
-  let api := publication.routes context.dc context.fresh executePrepared
+  let api := publication.routes context.dc context.fresh executePrepared (app.http context)
   routerService (withPages api (app.pages context)) publication.bodyFormat codecs
 
 /-- Open the database and auth context, build the exact publication and run `k` with the
@@ -265,6 +269,8 @@ structure PublicApp (s : Type) [IsSchema s] : Type 1 where
   migrations : List LeanDb.SchemaMigration := []
   /-- Extra GET routes (LeanReact's pages and assets); see `PageRoute`. -/
   pages : List PageRoute := []
+  /-- The host owns any shared listener supplied here. -/
+  http : DbConns → HttpOptions := fun _ => {}
 
 def PublicApp.emitClient {s} [IsSchema s] (app : PublicApp s) (out : System.FilePath) : IO Unit :=
   emitRouteClient app.descriptions out
@@ -279,7 +285,7 @@ def PublicApp.withService {s} [IsSchema s] (app : PublicApp s) (config : AppConf
     | .error errors =>
       throw (IO.userError s!"app publication assembly failed: {errors.toList.map fun error => (error.code, error.params)}")
     | .ok publication =>
-      let api := publication.routes dc (clock config.clockFile) executePrepared
+      let api := publication.routes dc (clock config.clockFile) executePrepared (app.http dc)
       k (routerService (withPages api app.pages) publication.bodyFormat codecs)
   finally dc.close
 
@@ -316,7 +322,8 @@ def apiEndpoints (apiName : Lean.Name) : CommandElabM (Array (String × String �
     let method ← match body.getAppFn.constName? with
       | some ``LeanApi.Core.Endpoint.post => pure "post"
       | some ``LeanApi.Core.Endpoint.get => pure "get"
-      | _ => throwError "{constant} is not `Endpoint.post`/`Endpoint.get` of a published operation"
+      | some ``LeanApi.Core.Endpoint.getQuery => pure "getQuery"
+      | _ => throwError "{constant} is not an endpoint of a published operation"
     let some template := body.getAppArgs.findSome? fun | .lit (.strVal path) => some path | _ => none
       | throwError "{constant}: no literal path"
     let some operation := body.getAppArgs.findSome? fun arg => match arg.getAppFn with
@@ -432,7 +439,8 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
     let opIdent := rootIdent operation
     let binding ← `(route_binding% $methodIdent $templateLit $opIdent)
     let reqInferIdent := rootIdent (function ++ `Requirements ++ `infer)
-    let requirements ← `(($reqInferIdent))
+    -- Operations with no storage requests leave the resource argument unconstrained.
+    let requirements ← `(($reqInferIdent (resources := LeanApi.Native.resources $schema)))
     -- The actor family `f.Actor`, read off the operation.
     let actor ← liftTermElabM do
       let family ← whnf (mkConst (function ++ `Actor))
@@ -455,7 +463,10 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
         let fn := rootIdent (if query then ``LeanApi.Native.assembleQueryAt else ``LeanApi.Native.assembleCommandAt)
         match actor with
         | none =>
-          `($fn (Actor := fun _ => Unit) context codecs $binding $opIdent $requirements)
+          if query then
+            `(LeanApi.Native.assembleAnonymousQueryAt context codecs $binding $opIdent $requirements)
+          else
+            `($fn (Actor := fun _ => Unit) context codecs $binding $opIdent $requirements)
         | some (optional, actorTerm, _) =>
           let helper := rootIdent (if optional then ``LeanApi.Native.optionalPrincipalActor else ``LeanApi.Native.principalActor)
           let profileId := rootIdent accounts.profile

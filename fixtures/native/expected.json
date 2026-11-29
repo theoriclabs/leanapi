@@ -1,4 +1,5 @@
 {
+  "AuthenticatedCache": "Application type mismatch",
   "PublicSignedIn": "Board.write takes an actor (Board.SignedIn), but app% board has no accounts",
   "UndeclaredCredential": "RouteChecks.Party is not a declared credential",
   "SessionWire": "failed to synthesize\n  Ontology.Wire RouteChecks.app.Session",
@@ -6,5 +7,6 @@
   "QueryWrite": "Application type mismatch",
   "RouteGetCommand": "GET \"/parties/:party/rsvp\" requires a query operation",
   "RouteMissingParam": "path parameter :id in \"/parties/:id/rsvp\" has no matching input field",
-  "RoutePathCodec": "path parameter :password"
+  "RoutePathCodec": "path parameter :password",
+  "RouteQueryOptIn": "use getQuery to bind query parameters"
 }

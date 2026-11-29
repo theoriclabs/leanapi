@@ -1,4 +1,5 @@
 import TestsNative.ContractFixture
+import TestsNative.HttpChecks
 import TestsNative.AuthChecks
 import TestsNative.NativeChecks
 import TestsNative.RouteChecks
@@ -53,6 +54,7 @@ def prepared : IO UInt32 := do
 
 def main (args : List String) : IO UInt32 := do
   match args with
+  | ["http"] => HttpChecks.run; pure 0
   | ["contract"] => NativeFixture.run; pure 0
   | ["prepared"] => prepared
   | ["kdf"] => KdfGateChecks.run; pure 0
@@ -61,6 +63,7 @@ def main (args : List String) : IO UInt32 := do
   | "routes" :: rest => RouteChecks.main rest
   | "post" :: rest => PostAppChecks.main rest
   | [] =>
+    HttpChecks.run
     NativeFixture.run
     let preparedCode ← prepared
     KdfGateChecks.run
@@ -70,5 +73,5 @@ def main (args : List String) : IO UInt32 := do
     let post ← PostAppChecks.main []
     pure (if preparedCode == 0 && routes == 0 && post == 0 then 0 else 1)
   | _ => do
-    IO.eprintln "usage: leanapi_native_checks [contract | prepared | kdf | read | command | routes [--serve] | post [serve]]"
+    IO.eprintln "usage: leanapi_native_checks [http | contract | prepared | kdf | read | command | routes [--serve] | post [serve]]"
     pure 2

@@ -18,5 +18,6 @@
   "RejectOperationOutput": "ype mismatch",
   "RejectPath": "ype mismatch",
   "RejectReference": "ype mismatch",
-  "ApiDuplicate": "listed twice"
+  "ApiDuplicate": "listed twice",
+  "SecretQuery": "which has no query codec"
 }
