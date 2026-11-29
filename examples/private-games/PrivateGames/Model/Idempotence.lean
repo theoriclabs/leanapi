@@ -92,6 +92,7 @@ theorem keyed_replay (r : Req) (w : World) (p : PlayerId) (op : Op) (ps : List (
     (hk : i.keyed = some k)
     (hfresh : Fresh p k w)
     (hplan : core p i (load p w i.need) = .write wr (some k) build)
+    (hbuffered : (commit p wr (some k) build w).1.stream = none)
     (hcommitted : (commit p wr (some k) build w).1 ≠ hidden ∨ ∃ g, wr = .insertGame g) :
     let (res, w') := step r w
     step r w' = (markReplay res, w') := by
@@ -107,10 +108,10 @@ theorem keyed_replay (r : Req) (w : World) (p : PlayerId) (op : Op) (ps : List (
       · rfl
   have hauth' : authenticate { r with params := ps } (commit p wr (some k) build w).2 = .ok p := by
     rw [authenticate_view hs, hauth]
-  simp only [hauth', hdec]
+  simp only [hauth']
   have hrc := load_receipt p (commit p wr (some k) build w).2 i k _ hk (commit_records p wr k build w hfresh hcommitted)
   rw [core_replay p i _ k _ hk hrc rfl]
-  simp [runPlan, Receipt.toRes, Receipt.ofRes]
+  simp only [Receipt.toRes_ofRes _ _ hbuffered]
 
 /-! ## Reads do not change the world -/
 

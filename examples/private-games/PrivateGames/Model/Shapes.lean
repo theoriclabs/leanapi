@@ -714,6 +714,7 @@ theorem keyed_replay_after (r : Req) (w : World) (p : PlayerId) (op : Op) (ps : 
     (hk : i.keyed = some k)
     (hfresh : Fresh p k w)
     (hplan : core p i (load p w i.need) = .write wr (some k) build)
+    (hbuffered : (commit p wr (some k) build w).1.stream = none)
     (hcommitted : (commit p wr (some k) build w).1 ≠ hidden ∨ ∃ g, wr = .insertGame g)
     (rs : List Req) :
     step r (runReqs rs (step r w).2) = (markReplay (step r w).1, runReqs rs (step r w).2) := by
@@ -738,6 +739,6 @@ theorem keyed_replay_after (r : Req) (w : World) (p : PlayerId) (op : Op) (ps : 
   rw [resolve_route_params hroute]
   simp only [operate, hauth', hdec]
   rw [core_replay p i _ k _ hk hrc rfl]
-  simp [runPlan, Receipt.toRes, Receipt.ofRes]
+  simp only [runPlan, Receipt.toRes_ofRes _ _ hbuffered]
 
 end PrivateGames.Model

@@ -41,6 +41,12 @@ def markReplay (r : Res) : Res := r.setHeader replayHeader.1 replayHeader.2
 def Receipt.ofRes (fp : String) (r : Res) : Receipt := ⟨fp, r.status, r.headers, r.body⟩
 def Receipt.toRes (rc : Receipt) : Res := markReplay { status := rc.status, headers := rc.headers, body := rc.body }
 
+/-- A receipt preserves the complete replayable response for a buffered write. -/
+theorem Receipt.toRes_ofRes (fp : String) (r : Res) (h : r.stream = none) :
+    (Receipt.ofRes fp r).toRes = markReplay r := by
+  cases r
+  simp_all [Receipt.ofRes, Receipt.toRes]
+
 /-- A keyed request's retry identity, as the framework computes it
     (`LeanApi.Retry`): the endpoint, the key, and the fingerprint of the
     request as the endpoint reads it. The app never builds one. -/

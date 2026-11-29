@@ -12,7 +12,13 @@ mkdir -p "$logs"
 : > "$summary"
 export LEAN_NUM_THREADS=${LEAN_NUM_THREADS:-2}
 step() { echo "== $1: exit $2" >> "$summary"; }
-run() { local name=$1; shift; "$@" > "$logs/ddd-check-$name.log" 2>&1; step "$name" $?; }
+run() {
+  local name=$1 status=0
+  shift
+  "$@" > "$logs/ddd-check-$name.log" 2>&1 || status=$?
+  step "$name" "$status"
+  if [ "$status" -ne 0 ]; then exit "$status"; fi
+}
 date >> "$summary"
 free=$(df -k . | tail -1 | awk '{print $4}')
 echo "-- free: $((free / 1024)) MB" >> "$summary"
