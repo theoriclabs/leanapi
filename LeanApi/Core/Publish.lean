@@ -114,6 +114,14 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
             | .command => .command
             | .query => .query
           nodes.modify (·.push { kind := node.kind, effect, detail := node.entity, constraints := node.constraints })
+          let referenced := match fn with
+            | .const ``StorageRequest.joinViewPage _ => some `U
+            | .const ``StorageRequest.linkField _ => some `T
+            | _ => none
+          if let (some name, .const request _) := (referenced, fn) then
+            if let some (.const target _) ← requestNamedArg? request name args then
+              if target.toString != node.entity then
+                nodes.modify (·.push { kind := node.kind, effect := .query, detail := target.toString })
         else if let .const c _ := fn then
           if let some (_, effect) := operationRequests.find? (·.1 == c) then
             let detail ← requestEntity c args

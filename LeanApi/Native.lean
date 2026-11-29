@@ -1,4 +1,5 @@
 import LeanApi.Native.App
+import LeanApi.Http.DbContract
 
 /-! # LeanApi.Native: operations served over HTTP and SQLite
 

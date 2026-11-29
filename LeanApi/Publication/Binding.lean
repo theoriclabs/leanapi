@@ -51,6 +51,8 @@ structure PublicMetadata where
   publish : Option Publish := none
   /-- The success value carries `{ticket, expiresAt, topics}` for the gateway's event stream. -/
   issuesStreamTicket : Bool := false
+  readEntities : List String := []
+  writeEntities : List String := []
   deriving Repr, BEq
 
 /-- Authority failures use Contract's error channel; domain errors stay in the handler. -/
@@ -105,10 +107,14 @@ def Publish.toJson (publish : Publish) : Lean.Json :=
     ("alsoToActorField", match publish.alsoToActorField with | some field => .str field | none => .null)]
 
 def PublicMetadata.toJson (metadata : PublicMetadata) : Lean.Json :=
-  .mkObj [("title", .str metadata.title), ("description", .str metadata.description),
+  let json := Lean.Json.mkObj [("title", .str metadata.title), ("description", .str metadata.description),
     ("describePolicy", .str metadata.describePolicy),
     ("publish", match metadata.publish with | some publish => publish.toJson | none => .null),
     ("issuesStreamTicket", .bool metadata.issuesStreamTicket)]
+  let json := if metadata.readEntities.isEmpty then json
+    else json.setObjVal! "readEntities" (Lean.toJson metadata.readEntities)
+  if metadata.writeEntities.isEmpty then json
+  else json.setObjVal! "writeEntities" (Lean.toJson metadata.writeEntities)
 
 /-- One manifest entry: the operation description plus its HTTP binding and public metadata. -/
 def PublicOperation.toJson (op : PublicOperation) : Lean.Json :=

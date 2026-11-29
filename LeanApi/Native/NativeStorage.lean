@@ -15,7 +15,7 @@ def fault (code : String) (status : Nat := 500) : Contract.CallError Error :=
 None of them is a domain conflict: declared conflicts come back as values. -/
 def storageFault (fault : LeanDb.Native.StorageFault) : Contract.CallError Error :=
   Native.fault fault.code (match fault with
-    | .invalidReference _ => 400
+    | .invalidReference _ | .invalidQuery _ | .invalidNotification _ => 400
     | .invalidRow _ => 422
     | .missingReference _ | .restricted _ | .gone => 409
     | .invalidIdentity _ | .unmappedConflict _ => 500)

@@ -48,6 +48,7 @@ structure AppConfig where
   origin : Option String := none
   development : Bool := true
   clockFile : Option System.FilePath := none
+  postgresUrl : Option String := none
 
 /-- A GET route served next to the api (a page, an asset). When a GET endpoint has the same
 path shape, a navigation (`Accept: text/html`) gets this route and any other client the
@@ -77,7 +78,7 @@ structure NativeApp (s Profile : Type) [IsSchema s] [LeanDb.Model.Entity Profile
 
 def describeAt (binding : RouteBinding) (operation : LeanApi.Core.Operation k Actor I O E) :
     LeanApi.Publication.PublicOperation × Contract.Http.ErrorStatus × RouteBinding :=
-  ({ operation := operation.contract.describe, http := binding.publicHttp, metadata := {} },
+  ({ operation := operation.contract.describe, http := binding.publicHttp, metadata := Published.operationMetadata operation },
     Contract.Http.ErrorStatus.ofOperation operation.contract (fun _ => 422), binding)
 
 private def contractCodecs : IO Contract.Http.Codecs :=
@@ -88,7 +89,7 @@ private def contractCodecs : IO Contract.Http.Codecs :=
 /-- The generated client for the api's routes (templates, GET, plain bodies): each route as a
 `ClientRoute`, with the served manifest embedded verbatim. -/
 def emitRouteClient (descriptions : List (LeanApi.Publication.PublicOperation × Contract.Http.ErrorStatus × RouteBinding))
-    (out : System.FilePath) : IO Unit := do
+    (out : System.FilePath) (manifestOverride : Option Lean.Json := none) : IO Unit := do
   let codecs ← contractCodecs
   let routes := descriptions.map fun (operation, _, route) =>
     ({ identity := operation.operation.identity, method := route.methodName, path := route.path,
@@ -97,7 +98,7 @@ def emitRouteClient (descriptions : List (LeanApi.Publication.PublicOperation ×
   let manifest : Lean.Json := .mkObj [("operations", .arr (descriptions.map fun (operation, _, route) =>
     operation.toJson.setObjVal! "http" route.toJson).toArray)]
   Contract.Generate.emitClient (descriptions.map (·.1)) codecs (descriptions.map (·.2.1)) out "./runtime"
-    (routes := routes) (manifestOverride := some manifest)
+    (routes := routes) (manifestOverride := some (manifestOverride.getD manifest))
 
 def NativeApp.emitClient {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
     (app : NativeApp s Profile) (out : System.FilePath) : IO Unit :=
@@ -115,6 +116,7 @@ def clock (path : Option System.FilePath) : IO Env := do
 private def cli (config : AppConfig) : List String → IO AppConfig
   | [] => pure config
   | "--database" :: value :: rest => cli {config with database := value} rest
+  | "--postgres-url" :: value :: rest => cli {config with postgresUrl := some value} rest
   | "--clock-file" :: value :: rest => cli {config with clockFile := some value} rest
   | "--host" :: value :: rest => cli {config with host := value} rest
   | "--port" :: value :: rest => do
@@ -127,15 +129,15 @@ private def cli (config : AppConfig) : List String → IO AppConfig
 def configure (config : AppConfig) : IO AppConfig := do
   let mut args := []
   for (key, option) in [("LEANAPP_DATABASE", "--database"), ("LEANAPP_CLOCK_FILE", "--clock-file"),
-      ("LEANAPP_HOST", "--host"), ("LEANAPP_PORT", "--port")] do
+      ("LEANAPP_HOST", "--host"), ("LEANAPP_PORT", "--port"),
+      ("LEANAPP_POSTGRES_URL", "--postgres-url")] do
     if let some value ← IO.getEnv key then args := args ++ [option, value]
   cli config args
 
 /-- A navigation request: the client lists `text/html` in Accept. `fetch` defaults to
 `*/*`, and curl to `*/*`, so both reach the endpoint. -/
 def acceptsHtml (req : Req) : Bool :=
-  (req.headerAll "accept").any fun line => (line.splitOn ",").any fun range =>
-    ((range.splitOn ";").headD "").trimAscii.toString.toLower == "text/html"
+  LeanApi.Http.prefersMedia req "text/html" "application/json"
 
 /-- Apps with plain routes answer framework failures, unknown paths included, in the
 `{"error": …}` envelope. -/
@@ -162,8 +164,11 @@ def withPages (api : List Route) (pages : List PageRoute) : List Route :=
   let pageRoutes := pages.map fun page =>
     match api.find? (fun r => r.method == .get && shape r.template == shape (template page)) with
     | some endpoint =>
+      let pageSegments := (parseTemplate (template page)).toOption.getD []
       let negotiated : App := fun req => do
-        let response ← if acceptsHtml req then page.handler req else endpoint.handler req
+        let response ← if acceptsHtml req then
+          page.handler { req with params := (matchSegs pageSegments req.path).getD req.params }
+        else endpoint.handler req
         return response.addHeader "vary" "Accept"
       { endpoint with handler := negotiated }
     | none => Route.get (template page) page.handler
@@ -221,16 +226,49 @@ def gateDatabase (s : Type) [IsSchema s] (migrations : List LeanDb.SchemaMigrati
       (← IO.getStdout).flush
     return none
 
+private def withPostgresPool (url : String) (run : LeanDb.Postgres.Pool → IO A) : IO A := do
+  let .ok pool ← LeanDb.Postgres.Pool.newFromUrl url
+    | throw (IO.userError "could not open the PostgreSQL pool")
+  try run pool finally pool.close
+
+private def postgresGate (s : Type) [IsSchema s] (pool : LeanDb.Postgres.Pool)
+    (migrations : List LeanDb.SchemaMigration) : IO Unit := do
+  match ← pool.withConn (LeanDb.Postgres.Gate.apply (LeanDb.Gate.Target.ofSchema s) migrations) with
+  | .error err => throw (IO.userError err.message)
+  | .ok outcome => if outcome matches .applied .. then IO.println outcome.render
+
 /-- An app executable over schema `s`: `LEANAPP_EMIT_CLIENT` emits the client;
 `migrate --check` / `migrate` run LeanDB's `Gate.command?`; otherwise the startup gate, then
 `serve`. `LEANAPP_*` overrides apply to all of them. -/
 def runApp (s : Type) [IsSchema s] (migrations : List LeanDb.SchemaMigration)
     (emit : System.FilePath → IO Unit) (serve : AppConfig → IO Unit)
-    (args : List String) (config : AppConfig := {}) : IO UInt32 := do
+    (args : List String) (config : AppConfig := {}) (supportsPostgres : Bool := false) : IO UInt32 := do
   if let some path ← IO.getEnv "LEANAPP_EMIT_CLIENT" then
     emit path
     return 0
   let config ← configure config
+  if let some url := config.postgresUrl then
+    unless supportsPostgres do
+      IO.eprintln "this app has no PostgreSQL publication"
+      return 2
+    match args with
+    | [] =>
+      serve config
+      return 0
+    | ["migrate"] =>
+      withPostgresPool url fun pool => postgresGate s pool migrations
+      return 0
+    | ["migrate", "--check"] => return ← withPostgresPool (A := UInt32) url fun pool => do
+      match ← pool.withConn (LeanDb.Postgres.Gate.check (LeanDb.Gate.Target.ofSchema s) migrations) with
+      | .error err =>
+        IO.eprintln err.message
+        return 1
+      | .ok status =>
+        IO.println status.render
+        return if status matches .refused .. then LeanDb.Gate.refusedExit else 0
+    | _ =>
+      IO.eprintln "unsupported PostgreSQL app arguments"
+      return 2
   if let some code ← LeanDb.Gate.command? config.database (LeanDb.Gate.Target.ofSchema s) migrations args then
     return code
   unless args.isEmpty do
@@ -271,14 +309,36 @@ structure PublicApp (s : Type) [IsSchema s] : Type 1 where
   pages : List PageRoute := []
   /-- The host owns any shared listener supplied here. -/
   http : DbConns → HttpOptions := fun _ => {}
+  /-- Entity revision names explicitly visible to all clients of this PostgreSQL app. -/
+  postgresPublicEntities : List String := []
 
 def PublicApp.emitClient {s} [IsSchema s] (app : PublicApp s) (out : System.FilePath) : IO Unit :=
   emitRouteClient app.descriptions out
+
+private def PublicApp.withPostgresService {s} [IsSchema s] (app : PublicApp s)
+    (config : AppConfig) (url : String) (codecs : Contract.Http.Codecs) (k : Service → IO A) : IO A :=
+  withPostgresPool url fun pool => do
+    let .ok publication := app.build codecs
+      | throw (IO.userError "app publication assembly failed")
+    unless publication.publications.all (·.postgres.isSome) do
+      throw (IO.userError "an app route has no PostgreSQL interpreter")
+    let revisions := postgresRevisions pool (← Tokens.generate)
+    let serve := fun (invalidations : Option LeanApi.Http.InvalidationEvents) => do
+      let .ok routes := publication.routesPostgres pool (clock config.clockFile) { revisions := some revisions, invalidations }
+        | throw (IO.userError "an app route has no PostgreSQL interpreter")
+      k (routerService (withPages routes app.pages) publication.bodyFormat codecs)
+    postgresGate s pool app.migrations
+    if app.postgresPublicEntities.isEmpty then return ← serve none
+    let .ok feed ← pool.openInvalidationFeed
+      | throw (IO.userError "could not open the PostgreSQL invalidation feed")
+    try serve (some (postgresInvalidations feed app.postgresPublicEntities))
+    finally feed.close
 
 /-- Open the database, build the exact publication and run `k` with the service. -/
 def PublicApp.withService {s} [IsSchema s] (app : PublicApp s) (config : AppConfig)
     (k : Service → IO α) : IO α := do
   let codecs ← contractCodecs
+  if let some url := config.postgresUrl then return ← app.withPostgresService config url codecs k
   let dc ← DbConns.open config.database (IsSchema.specs s) 2
   try
     match app.build codecs with
@@ -293,7 +353,7 @@ def PublicApp.withService {s} [IsSchema s] (app : PublicApp s) (config : AppConf
 def PublicApp.main {s} [IsSchema s] (app : PublicApp s) (args : List String) (config : AppConfig := {}) : IO UInt32 :=
   runApp s app.migrations app.emitClient
     (fun config => app.withService config fun service => LeanApi.serve service { host := config.host, port := config.port })
-    args config
+    args config (supportsPostgres := true)
 
 def PublicApp.serve {s} [IsSchema s] (app : PublicApp s) (config : AppConfig := {}) : IO Unit := do
   let code ← app.main [] config
@@ -471,6 +531,7 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
           let helper := rootIdent (if optional then ``LeanApi.Native.optionalPrincipalActor else ``LeanApi.Native.principalActor)
           let profileId := rootIdent accounts.profile
           `($fn (Actor := fun _ => $actorTerm) (actorContext := $helper (P := $profileId) inferInstance rfl) context codecs $binding $opIdent $requirements)
+    let publish ← `(LeanApi.Native.Published.withOperationMetadata $opIdent $publish)
     entries := entries.push (operation, binding, publish)
   let descTerms : Array Term ← entries.mapM fun (operation, binding, _) => do
     let opId := rootIdent operation

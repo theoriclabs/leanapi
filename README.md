@@ -3,7 +3,7 @@
 **A fully functional API server for Lean 4. Think of it as Express or FastAPI, for Lean.**
 
 
-> **Status: v0.6.0.** LeanAPI is experimental and its APIs may change.
+> **Status: v0.7.0.** LeanAPI is experimental and its APIs may change.
 
 ## Features
 
@@ -22,11 +22,11 @@ In your `lakefile.toml`:
 [[require]]
 name = "leanapi"
 git = "https://github.com/theoriclabs/leanapi"
-rev = "v0.6.0"
+rev = "v0.7.0"
 ```
 
 You need:
-- `leanprover/lean4:v4.36.0` for LeanAPI v0.6.0;
+- `leanprover/lean4:v4.36.0` for LeanAPI v0.7.0;
 - OpenSSL 3 (`brew install openssl@3`, or `apt install libssl-dev`).
 
 ## Hello World

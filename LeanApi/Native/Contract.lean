@@ -4,6 +4,7 @@ import LeanApi.Http.Invalidation
 import LeanContract.Http
 import LeanContract.Generate
 import LeanContract.Envelope
+import LeanDb.Postgres
 
 /-! Optional LeanContract bridge. Existing RFC 9457 endpoints are unaffected.
 Only explicit, typed publications enter this adapter. Native lowering is trusted;
@@ -341,6 +342,9 @@ def inputFromRequest (codecs : Contract.Http.Codecs) (binding : RouteBinding)
   operation.inputCodec.decode value |>.mapError
     (fun errors => failureReply binding.format codecs (.decode errors : CallError Empty))
 
+abbrev PostgresEndpoint := LeanDb.Postgres.Pool → IO Env → Req →
+  Option LeanApi.Http.RevisionSource → IO (Except DbFault Res)
+
 /-- A checked publication. The constructor is private: raw handlers need the explicit
 `TrustedAdapter` entry point. Importing a storage entity does not export any route. -/
 structure Published (s : Type) [IsSchema s] where
@@ -356,6 +360,7 @@ structure Published (s : Type) [IsSchema s] where
     (revisions : Option LeanApi.Http.RevisionSource := none) → IO (Except DbFault Res)
   cachePolicy : LeanApi.Core.CachePolicy := .privateNoStore
   progressSchema : Option WireSchema := none
+  postgres : Option PostgresEndpoint := none
 
 /-- Native response metadata, excluded from public operation codecs. Applied only
 after the transaction commits; aborted authentication must never issue cookies. -/
@@ -389,7 +394,7 @@ def queryAt (codecs : Contract.Http.Codecs) (operation : Operation .query Input 
     binding, fun req run _ => run fun env => match inputFromRequest codecs binding operation req with
       | .error response => pure response
       | .ok input => resultReplyAt binding.format codecs operation status <$> handler env req input,
-    .privateNoStore, none⟩
+    .privateNoStore, none, none⟩
 
 /-- Public cache opt-in requires an anonymous query. Its handler cannot inspect
 cookies, headers, or the raw request. Every entity that governs its result must be
@@ -432,7 +437,7 @@ def commandAt (codecs : Contract.Http.Codecs) (operation : Operation .command In
       | .ok input => .bind
           (Txn.mapErr (fun error => resultReplyAt binding.format codecs operation status (.error error)) (handler env req input))
           (fun output => .pure (resultReplyAt binding.format codecs operation status (.ok output))),
-    .privateNoStore, none⟩
+    .privateNoStore, none, none⟩
 
 /-- Trusted rank-2 command lowering. Any typed failure aborts every write. Actor/profile
 resolution belongs in this program, after the transaction's environment is sampled. -/
@@ -555,17 +560,38 @@ the newer DB-owned prepared runner used by an integrated source graph. -/
 abbrev Executor (s : Type) [IsSchema s] :=
   DbProg.EnvExecutor s
 
-def toRoute (publication : Published s) (dc : DbConns) (fresh : IO Env := Env.fresh)
-    (execute : Executor s := DbProg.execWithEnv)
-    (revisions : Option LeanApi.Http.RevisionSource := none) : LeanApi.Route where
+def operationMetadata (operation : LeanApi.Core.Operation k Actor I O E) :
+    LeanApi.Publication.PublicMetadata :=
+  { readEntities := operation.metadata.readEntities, writeEntities := operation.metadata.writeEntities }
+
+def withOperationMetadata {s} [IsSchema s] (operation : LeanApi.Core.Operation k Actor I O E)
+    (publication : Published s) : Published s :=
+  { publication with publicInfo := { publication.publicInfo with metadata := operationMetadata operation } }
+
+def withPostgres (publication : Published s) (run : PostgresEndpoint) : Published s :=
+  { publication with postgres := some run }
+
+private def makeRoute (publication : Published s) (run : Req → IO (Except DbFault Res)) : LeanApi.Route where
   method := publication.route.method
   template := publication.route.routerTemplate
   bodyLimit := publication.route.maxBodyBytes.getD (1024 * 1024)
   name := some s!"{publication.publicInfo.operation.identity.namespaceName}.{publication.publicInfo.operation.identity.name}"
   handler req := do
-    match ← publication.runWith req (fun program => execute dc fresh program) revisions with
+    match ← run req with
     | .ok response => return response
     | .error fault => return databaseReplyAt publication.route.format fault
+
+def toRoute (publication : Published s) (dc : DbConns) (fresh : IO Env := Env.fresh)
+    (execute : Executor s := DbProg.execWithEnv)
+    (revisions : Option LeanApi.Http.RevisionSource := none) : LeanApi.Route :=
+  publication.makeRoute fun req => publication.runWith req (fun program => execute dc fresh program) revisions
+
+def toPostgresRoute (publication : Published s) (pool : LeanDb.Postgres.Pool) (fresh : IO Env)
+    (revisions : Option LeanApi.Http.RevisionSource) : Validation LeanApi.Route :=
+  match publication.postgres with
+  | some run => .ok (publication.makeRoute fun req => run pool fresh req revisions)
+  | none => Validation.fail "app.postgres_endpoint_unavailable" []
+      [("path", publication.route.path)]
 
 end Published
 
@@ -614,12 +640,20 @@ def manifestJson (app : Application s) : Json :=
     | none => json
     | some schema => json.setObjVal! "progress" schema.toJson).toArray)]
 
-def routes (app : Application s) (dc : DbConns) (fresh : IO Env := Env.fresh)
-    (execute : Published.Executor s := DbProg.execWithEnv) (http : HttpOptions := {}) : List LeanApi.Route :=
+private def withManifest (app : Application s) (routes : List LeanApi.Route)
+    (http : HttpOptions) : List LeanApi.Route :=
   let events := http.invalidations.toList.map LeanApi.Http.InvalidationEvents.route
   { method := .get, template := "/api/manifest", handler := fun _ =>
-      pure (privateReply (Res.json app.manifestJson)) } ::
-  app.publications.map (fun p => p.toRoute dc fresh execute http.revisions) ++ events
+      pure (privateReply (Res.json app.manifestJson)) } :: routes ++ events
+
+def routes (app : Application s) (dc : DbConns) (fresh : IO Env := Env.fresh)
+    (execute : Published.Executor s := DbProg.execWithEnv) (http : HttpOptions := {}) : List LeanApi.Route :=
+  app.withManifest (app.publications.map (fun p => p.toRoute dc fresh execute http.revisions)) http
+
+def routesPostgres (app : Application s) (pool : LeanDb.Postgres.Pool) (fresh : IO Env)
+    (http : HttpOptions := {}) : Validation (List LeanApi.Route) := do
+  let routes ← app.publications.mapM fun p => p.toPostgresRoute pool fresh http.revisions
+  return app.withManifest routes http
 
 def service (app : Application s) (dc : DbConns) (stack : Stack := {})
     (fresh : IO Env := Env.fresh) (execute : Published.Executor s := DbProg.execWithEnv)

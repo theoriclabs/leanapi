@@ -148,6 +148,7 @@ def mapErr (g : ε → ε') : {α : Type} → Txn σ s ε α → Txn σ s ε' α
   | _, .pure a => .pure a
   | _, .bind m f => .bind (mapErr g m) (fun a => mapErr g (f a))
   | _, .liftRead r => .liftRead r
+  | _, .bumpEntityRevision entity => .bumpEntityRevision entity
   | _, @Txn.get _ _ _ _ α i h id => @Txn.get _ _ _ _ α i h id
   | _, @Txn.lookup _ _ _ _ α i1 i2 h ix k => @Txn.lookup _ _ _ _ α i1 i2 h ix k
   | _, .throw e => .throw (g e)

@@ -68,6 +68,12 @@ instance : QueryParam Nat := .ofText toString decodeNat
 instance : QueryParam Int := .ofText toString decodeInt
 instance : QueryParam Bool := .ofText toString decodeBool
 instance : QueryParam String := .ofText id .ok
+instance : QueryParam PageCursor := .ofText PageCursor.toToken PageCursor.ofToken
+instance : QueryParam OrderDir := .ofText
+  (fun | .asc => "asc" | .desc => "desc")
+  (fun | "asc" => .ok .asc | "desc" => .ok .desc | _ => .error "url.invalid_order_direction")
+  (some ["asc", "desc"])
+
 
 @[instance_reducible] def QueryParam.optional (inner : QueryParam α) : QueryParam (Option α) where
   encodeQuery value := value.bind inner.encodeQuery
@@ -124,5 +130,11 @@ partial def resolveQueryParam? (type : Expr) : MetaM (Option Expr) := do
     if (Deriving.enumDeclarations.getState (← getEnv)).contains name then
       return some (← mkAppOptM ``enumQueryParam #[some type, none, none])
   return none
+
+/-- Reuse the route elaborator's checked codec for a derived closed enum in a typed client. -/
+elab "query_param% " ty:term : term => do
+  let type ← Lean.Elab.Term.elabType ty
+  let some codec ← resolveQueryParam? type | Lean.throwErrorAt ty "No checked QueryParam for {type}"
+  return codec
 
 end LeanApi.Core

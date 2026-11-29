@@ -8,7 +8,7 @@ open LeanApi LeanApi.Http Std Std.Http Std.Http.Internal Std.Async
 private def check (ok : Bool) (message : String) : IO Unit :=
   unless ok do throw (IO.userError message)
 
-private def waitFor (client : Mock.Client) (marker : String) (initial : String := "") : Async String := do
+def waitFor (client : Mock.Client) (marker : String) (initial : String := "") : Async String := do
   let mut received := initial
   repeat
     if (received.splitOn marker).length > 1 then return received

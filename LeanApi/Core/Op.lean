@@ -24,7 +24,8 @@ inductive CachePolicy where
 
 /-- Per-operation cache declaration for generated native apps. Only an anonymous
 query can have an instance. Queries without a declaration are private. All reads that
-govern a revision validator belong in `readEntities`, using the backend's names. -/
+govern a revision validator are inferred for generated apps. Use `readEntities`
+for additional dependencies, using the backend's names. -/
 class QueryCache (operation : Operation .query (fun _ => Unit) Input Output Error) where
   policy : CachePolicy
   readEntities : List String := []

@@ -4,6 +4,7 @@ import TestsNative.AuthChecks
 import TestsNative.NativeChecks
 import TestsNative.RouteChecks
 import TestsNative.PostApp
+import TestsNative.Wave3Views
 import LeanApiTests.TransactionClock
 import LeanApi.Native
 
@@ -54,7 +55,7 @@ def prepared : IO UInt32 := do
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["http"] => HttpChecks.run; pure 0
+  | ["http"] => HttpChecks.run; Wave3Views.run; pure 0
   | ["contract"] => NativeFixture.run; pure 0
   | ["prepared"] => prepared
   | ["kdf"] => KdfGateChecks.run; pure 0
@@ -64,6 +65,7 @@ def main (args : List String) : IO UInt32 := do
   | "post" :: rest => PostAppChecks.main rest
   | [] =>
     HttpChecks.run
+    Wave3Views.run
     NativeFixture.run
     let preparedCode ← prepared
     KdfGateChecks.run

@@ -1,5 +1,5 @@
 name = "leanapi"
-version = "0.6.0"
+version = "0.7.0"
 defaultTargets = ["LeanApi", "PolicyView", "Helpdesk", "Billing", "Scheduling", "TeamsDemo"]
 
 # Crypto dependency (M2), pinned by tag.
@@ -14,7 +14,7 @@ rev = "v0.1.1"
 [[require]]
 name = "leandb"
 git = "https://github.com/theoriclabs/LeanDB"
-rev = "v0.7.1"
+rev = "v0.10.0"
 
 # Wire codecs and checked value types (`Ontology`).
 [[require]]

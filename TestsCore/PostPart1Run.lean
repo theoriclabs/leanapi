@@ -175,6 +175,7 @@ def checkWitness : StorageRequest tagged.toStorageResources Scope access A → L
       expect link.down key.identity
       expect targets.down (HasTypeId.typeId (α := T)).name
       expect column.down "Person.name"
+  | _ => throw (.unsupportedConstraint "unexpected request in tagged storage fixture")
 
 /-- Memory, after checking every storage request's witness. -/
 def taggedRequest : Request Scope k A tagged → LeanApi.Memory.Engine A

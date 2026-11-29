@@ -195,6 +195,14 @@ structure FlowMetadata where
   kdf : List KdfStep := []
   deriving Repr
 
+/-- Exact watched entity names from the published flow, in first-use order. -/
+def FlowMetadata.readEntities (metadata : FlowMetadata) : List String :=
+  (metadata.nodes.map (·.detail)).filter (! ·.isEmpty) |>.eraseDups
+
+def FlowMetadata.writeEntities (metadata : FlowMetadata) : List String :=
+  (metadata.nodes.filterMap fun node =>
+    if node.effect == .command && !node.detail.isEmpty then some node.detail else none).eraseDups
+
 /-- A published operation: its public wire contract (`Contract.Operation`), the typed
 capabilities its body demands, and its body generalized over the family. -/
 structure Operation (kind : Contract.OperationKind) (Actor : Type → Type) (Input Output Error : Type) where

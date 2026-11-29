@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.7.0
+
+- Typed GET query parameters and enum path parameters are available in generated clients. LeanDB views can use the `OrderDir` and `PageCursor` URL codecs.
+- Public queries can opt into HTTP revalidation. Generated view dependencies feed revision-based ETags. SSE supports entity invalidation and typed command progress.
+- Public `app%` applications can serve their portable operations on PostgreSQL with `LEANAPP_POSTGRES_URL`. Set `PublicApp.postgresPublicEntities` to expose selected entity revisions over the shared feed. Apps with accounts and native `DbApi` programs use SQLite.
+- `DbContractApp` publishes proved `DbApi` routes to LeanContract and negotiates HTML pages with typed preload on the same SQLite reader pool.
+
 ## 0.6.0 (2026-11-24)
 
 - **Toolchain:** Lean 4.36.0, including the `Std.Http` socket-read changes first tested on the September nightly. LeanDB, LeanOntology, and LeanCrypto pins match the new toolchain.

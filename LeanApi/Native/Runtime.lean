@@ -1,3 +1,4 @@
+import LeanApi.Native.Postgres
 import LeanApi.Native.Native
 
 namespace LeanApi.Native
@@ -222,15 +223,17 @@ Origin or CSRF check, presented credentials ignored. -/
 def assemblePublicCommandAt {s I O E} [IsSchema s] (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : LeanApi.Core.Operation .command (fun _ => Unit) I O E)
     (requirements : operation.Requirements (Native.resources s)) : Published s :=
-  publishCommandWithResourcesAt codecs operation requirements (fun _ _ => pure ())
-    (fun env => Native.commandAlgebra env) (fun _ => 422) binding
+  (publishCommandWithResourcesAt codecs operation requirements (fun _ _ => pure ())
+    (fun env => Native.commandAlgebra env) (fun _ => 422) binding).withPostgres
+      (publicCommandPostgres codecs binding operation requirements)
 
 /-- Publish a query of an app with no accounts at an explicit route (GET allowed). -/
 def assemblePublicQueryAt {s I O E} [IsSchema s] (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : LeanApi.Core.Operation .query (fun _ => Unit) I O E)
     (requirements : operation.Requirements (Native.resources s))
     (cache : QueryCache operation := by first | infer_instance | exact ⟨.privateNoStore, []⟩) : Published s :=
-  if cache.policy == .privateNoStore then
+  let cache := { cache with readEntities := (operation.metadata.readEntities ++ cache.readEntities).eraseDups }
+  let publication := if cache.policy == .privateNoStore then
     publishQueryCheckedWithResourcesAt codecs operation requirements (fun _ _ => pure (.ok ()))
       Native.queryAlgebra (fun _ => 422) binding
   else
@@ -238,6 +241,7 @@ def assemblePublicQueryAt {s I O E} [IsSchema s] (codecs : Contract.Http.Codecs)
       (fun env input => queryFlowCheckedWithResources operation requirements (fun _ _ => pure (.ok ()))
         Native.queryAlgebra env {} input)
       (fun _ => 422) binding cache.policy cache.readEntities
+  publication.withPostgres (publicQueryPostgres codecs binding operation requirements cache)
 
 /-- An explicitly public query in an app with accounts has request-independent output.
 Private queries retain the normal handling of presented credentials. -/

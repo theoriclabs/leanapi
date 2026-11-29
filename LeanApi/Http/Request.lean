@@ -149,17 +149,20 @@ private def quality (params : List String) : Nat :=
       else ((digits ++ "000").take 3).toString.toNat?.getD 0
     else 0
 
-/-- Streaming requires an explicit SSE media range. Honor the quality of explicit JSON
-and prefer SSE on a tie so `text/event-stream, application/json` can request fallback. -/
-def acceptsSse (req : Req) : Bool := Id.run do
-  let mut sse := 0
-  let mut json := 0
+/-- Select an explicitly requested representation when its quality is nonzero and
+    at least the quality of an explicitly requested alternative. -/
+def prefersMedia (req : Req) (preferred alternative : String) : Bool := Id.run do
+  let mut selected := 0
+  let mut other := 0
   for header in req.headerAll "accept" do
     for range in header.splitOn "," do
       let parts := range.splitOn ";"
       let media := (parts.headD "").trimAscii.toString.toLower
-      if media == "text/event-stream" then sse := max sse (quality parts.tail)
-      if media == "application/json" then json := max json (quality parts.tail)
-  return sse > 0 && sse ≥ json
+      if media == preferred then selected := max selected (quality parts.tail)
+      if media == alternative then other := max other (quality parts.tail)
+  return selected > 0 && selected ≥ other
+
+/-- Streaming requires an explicit SSE media range. -/
+def acceptsSse (req : Req) : Bool := prefersMedia req "text/event-stream" "application/json"
 
 end LeanApi.Http
