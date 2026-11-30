@@ -13,11 +13,37 @@
 
   401 carries `WWW-Authenticate` for each scheme the route accepts. 403 is
   for authenticated actors denied by policy and is never produced here.
+
+  Secrets (tokens, MACs, passwords, digests) are compared with `secureEq`,
+  never `==`.
 -/
 import LeanApi.Http.Extract
 import LeanApi.Util.Base64
+import LeanCrypto
 
 namespace LeanApi
+
+/-! ## Constant-time comparison
+
+`LeanCrypto.constantTimeEq` is `CRYPTO_memcmp` over equal lengths, but it
+returns `false` at once when the lengths differ, so on its own it reveals
+whether a guess has the secret's length. `secureEqBytes` compares the
+SHA-256 digests of both sides instead: always 32 bytes against 32 bytes, so
+the comparison neither stops early nor depends on the lengths. Hashing
+takes time linear in each input's length; an attacker learns the length of
+their own input, and the secret side's length only through the SHA-256 block
+count, a few nanoseconds per 64 bytes. Equal digests stand for equal inputs
+(SHA-256 collision resistance). -/
+
+/-- Constant-time equality of secret bytes (see above). -/
+def secureEqBytes (a b : ByteArray) : Bool :=
+  LeanCrypto.constantTimeEq (LeanCrypto.sha256 a) (LeanCrypto.sha256 b)
+
+/-- Constant-time equality of secret strings (their UTF-8 bytes). -/
+def secureEq (a b : String) : Bool := secureEqBytes a.toUTF8 b.toUTF8
+
+/-- `secureEq` under the name used elsewhere for it. -/
+abbrev constantTimeEqStr (a b : String) : Bool := secureEq a b
 
 inductive AuthFailure where
   /-- No credentials for this authenticator's scheme were presented. -/

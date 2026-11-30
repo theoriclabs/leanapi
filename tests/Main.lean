@@ -16,6 +16,8 @@ import LeanApiTests.Idempotency
 import LeanApiTests.Helpdesk
 import LeanApiTests.Billing
 import LeanApiTests.Scheduling
+import LeanApiTests.BlockingPool
+import LeanApiTests.JwtSecurity
 
 open LeanApi.Test
 
@@ -36,6 +38,11 @@ def main : IO UInt32 := do
     Tests.HelpdeskHttp.run
     Tests.Billing.run
     Tests.Schedule.run
+    Tests.BlockingPool.run
+    Tests.JwtSecurity.run
     : TestM Unit).run {}
   IO.println s!"\n{r.passed} passed, {r.failed.length} failed"
-  return if r.failed.isEmpty then 0 else 1
+  (← IO.getStdout).flush
+  -- Exit now: a deadlocked blocking job (a regression) would otherwise hold
+  -- the process open, since the runtime waits for dedicated threads.
+  IO.Process.exit (if r.failed.isEmpty then 0 else 1)

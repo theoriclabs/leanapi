@@ -11,6 +11,14 @@
   Passwords: scrypt through `LeanCrypto.Password` (self-describing
   parameters, constant-time compare). `basicWithPasswords` builds a Basic
   authenticator from a lookup of the stored hash.
+
+  `LeanCrypto.Password.verify` derives the key with the stored parameters
+  and salt, with the stored hash's length, and compares with
+  `constantTimeEq` over equal lengths: constant time in the password. A
+  malformed stored hash returns `false` at once, but stored hashes are not
+  attacker-controlled. Unknown users verify against `dummy`, which should be
+  made with the same `Params` as real hashes (`dummyHashFor params`), or the
+  timing difference tells which user names exist.
 -/
 import LeanApi.Auth.Basic
 import LeanCrypto
@@ -27,6 +35,25 @@ def digest (token : String) : String := LeanCrypto.Hex.encode (LeanCrypto.sha256
 /-- Bearer authenticator: `lookupByDigest` should be an indexed lookup. -/
 def bearerAuth (lookupByDigest : String → IO (Option actor)) (realm : String := "api") : Authenticator actor :=
   bearer (fun t => lookupByDigest (digest t)) realm
+
+/-- The actor of the first entry whose token equals `token`, comparing the
+    SHA-256 digests in constant time against every entry (no early exit).
+    Empty configured tokens never match. -/
+def matchStatic (table : List (ByteArray × actor)) (token : String) : Option actor :=
+  let d := LeanCrypto.sha256 token.toUTF8
+  table.foldl (init := none) fun found (dt, a) =>
+    let hit := LeanCrypto.constantTimeEq d dt
+    match found with
+    | some _ => found
+    | none => if hit then some a else none
+
+/-- Bearer authentication against a fixed set of tokens (service keys, an
+    operations endpoint). The digests are computed once; each presented token
+    is hashed and compared with every entry in constant time. Use high-entropy
+    tokens (`generate`); empty tokens are dropped. -/
+def staticBearer (tokens : List (String × actor)) (realm : String := "api") : Authenticator actor :=
+  let table := (tokens.filter (!·.1.isEmpty)).map fun (t, a) => (LeanCrypto.sha256 t.toUTF8, a)
+  bearer (realm := realm) fun t => pure (matchStatic table t)
 
 end LeanApi.Tokens
 

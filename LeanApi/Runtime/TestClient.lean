@@ -37,19 +37,25 @@ def parseReply (raw : String) : Reply :=
     | _ => none
   { status, headers, body, raw }
 
-/-- Send raw bytes through a fresh connection and collect everything the
-    server writes until it closes. The request should say `Connection: close`
-    (the `request` helper does). -/
-def sendRaw (svc : Service) (raw : ByteArray) (remote : Option Net.SocketAddress := none) : IO String := do
+/-- The transport settings of the in-process client: the production limits
+    (`defaultHttpConfig`) with a short lingering timeout and no `Date`. -/
+def testHttpConfig : Std.Http.Config :=
+  { defaultHttpConfig with lingeringTimeout := 1000, generateDate := false }
+
+/-- Send raw bytes through a fresh connection served by `handler` (e.g.
+    `svc.handlerOn threads`) and collect everything the server writes until it
+    closes. The request should say `Connection: close` (`requestWith` does). -/
+def sendRawWith (handler : Request Body.Stream → ContextAsync (Response Body.Any)) (raw : ByteArray)
+    (remote : Option Net.SocketAddress := none) : IO String := do
   let (client, server) ← Mock.new
   let exts := match remote with
     | some a => Extensions.empty.insert (Std.Http.Server.RemoteAddr.mk a)
     | none => Extensions.empty
-  let handler := Std.Http.Server.Handler.ofFn (svc.handler (fun _ => pure ()))
+  let handler := Std.Http.Server.Handler.ofFn handler
   let out ← Async.block do
     client.send raw
     client.getSendChan.close
-    Std.Http.Server.serveConnection server handler { lingeringTimeout := 1000, generateDate := false } exts |>.run
+    Std.Http.Server.serveConnection server handler testHttpConfig exts |>.run
     let mut acc := ByteArray.empty
     repeat
       match ← client.tryRecv? with
@@ -58,15 +64,29 @@ def sendRaw (svc : Service) (raw : ByteArray) (remote : Option Net.SocketAddress
     return acc
   return String.fromUTF8? out |>.getD ""
 
+/-- Send raw bytes through a fresh connection and collect everything the
+    server writes until it closes. The request should say `Connection: close`
+    (the `request` helper does). -/
+def sendRaw (svc : Service) (raw : ByteArray) (remote : Option Net.SocketAddress := none) : IO String :=
+  sendRawWith (svc.handler (fun _ => pure ())) raw remote
+
+private def rawRequest (method target : String) (headers : List (String × String)) (body : String) : String :=
+  let hs := headers.foldl (fun acc (k, v) => acc ++ s!"{k}: {v}\r\n") ""
+  let len := if body.isEmpty && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "DELETE")
+    then "" else s!"Content-Length: {body.toUTF8.size}\r\n"
+  s!"{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{hs}{len}\r\n{body}"
+
 /-- A structured request. -/
 def request (svc : Service) (method : String) (target : String)
     (headers : List (String × String) := []) (body : String := "")
     (remote : Option Net.SocketAddress := none) : IO Reply := do
-  let hs := headers.foldl (fun acc (k, v) => acc ++ s!"{k}: {v}\r\n") ""
-  let len := if body.isEmpty && (method == "GET" || method == "HEAD" || method == "OPTIONS" || method == "DELETE")
-    then "" else s!"Content-Length: {body.toUTF8.size}\r\n"
-  let raw := s!"{method} {target} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{hs}{len}\r\n{body}"
-  return parseReply (← sendRaw svc raw.toUTF8 remote)
+  return parseReply (← sendRaw svc (rawRequest method target headers body).toUTF8 remote)
+
+/-- A structured request through an explicit handler. -/
+def requestWith (handler : Request Body.Stream → ContextAsync (Response Body.Any)) (method : String)
+    (target : String) (headers : List (String × String) := []) (body : String := "")
+    (remote : Option Net.SocketAddress := none) : IO Reply := do
+  return parseReply (← sendRawWith handler (rawRequest method target headers body).toUTF8 remote)
 
 def get (svc : Service) (target : String) (headers : List (String × String) := []) : IO Reply :=
   request svc "GET" target headers
