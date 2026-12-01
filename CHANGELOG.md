@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1 - 2026-12-01
+
+- Pin `LeanDB v0.11.1` (eliminating the transitive local `path` manifest entry for `leandb_pg_tls` so multi-hop downstream consumers such as `lean-react` resolve `leanapi` cleanly via `lake update`).
+
 ## 0.8.0 - 2026-11-30
 
 - **Rules carry their failure** (`LeanApi.Core.Rule`): a domain rule is a value, `Rule ε p := Except ε (PLift p)`, written `Rule.check _ .err` under its declared type. `validate` enforces it in an `Op` or a `ReadOp` (`let ⟨h⟩ ← validate r` binds `h : p`); `Rule.error?` reads it anywhere else, such as a browser form. Publication records each `validate` step with its failure. `require`, `ReadOp.require` and the scoped `require p err` syntax are deprecated: they chose the proposition and its error separately at each call site.
