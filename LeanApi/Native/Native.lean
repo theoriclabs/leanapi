@@ -64,6 +64,8 @@ def commandRequest {s Scope E A} [IsSchema s] (env : Env) (ttl : Nat)
     | some prepared => do
       store.startSession env prepared.session subject ttl
       pure (Ontology.Trusted.session subject)
+  -- TODO(THE-288): the three-phase external runtime (`ExternalImpl`); fail closed until then.
+  | @RequestF.external _ _ _ _ _ => Txn.throw (fault "external.unsupported")
 
 def queryAlgebra {s Scope E} [IsSchema s] (env : Env) :
     Algebra (ExceptT (Contract.CallError E) (Read s)) .query Scope (resources s) :=

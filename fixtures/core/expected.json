@@ -19,5 +19,13 @@
   "RejectPath": "ype mismatch",
   "RejectReference": "ype mismatch",
   "ApiDuplicate": "listed twice",
-  "SecretQuery": "which has no query codec"
+  "SecretQuery": "which has no query codec",
+  "ForgedExternalPrincipal": "is marked as private",
+  "SubjectInput": "type Subject has no wire codec",
+  "ExternalInReadOp": "but is expected to have type\n  ReadOp SimError",
+  "WriteBeforeExternal": "op.write_before_external",
+  "WriteBeforeExternalMatch": "op.write_before_external",
+  "DoubleExternal": "an operation makes at most one external call",
+  "ExternalPrincipalPublicMk": "deriving ExternalPrincipal requires `private mk ::`",
+  "ProgressNoWire": "the progress type Subject of `External.run Whisper` has no wire codec"
 }

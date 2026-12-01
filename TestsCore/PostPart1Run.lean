@@ -158,7 +158,7 @@ instance (storage : tagged.entity Person) : HasColumnResource tagged.toStorageRe
   ⟨⟨"Person.name"⟩⟩
 
 private def expect (actual expected : String) : LeanApi.Memory.Engine Unit :=
-  unless actual == expected do throw (.unsupportedConstraint s!"witness {actual} used for {expected}")
+  unless actual == expected do throw (.storage (.unsupportedConstraint s!"witness {actual} used for {expected}"))
 
 /-- The witness a storage request carries must be its own entity's / constraint's. -/
 def checkWitness : StorageRequest tagged.toStorageResources Scope access A → LeanApi.Memory.Engine Unit
@@ -175,7 +175,7 @@ def checkWitness : StorageRequest tagged.toStorageResources Scope access A → L
       expect link.down key.identity
       expect targets.down (HasTypeId.typeId (α := T)).name
       expect column.down "Person.name"
-  | _ => throw (.unsupportedConstraint "unexpected request in tagged storage fixture")
+  | _ => throw (.storage (.unsupportedConstraint "unexpected request in tagged storage fixture"))
 
 /-- Memory, after checking every storage request's witness. -/
 def taggedRequest : Request Scope k A tagged → LeanApi.Memory.Engine A
@@ -208,7 +208,7 @@ def genericBodies : IO Unit := do
   let wrong : getParty.Requirements tagged :=
     ⟨⟨⟨"Person"⟩⟩, ⟨⟨"Rsvp"⟩⟩, ⟨⟨"Person"⟩⟩, ⟨⟨"Rsvp.onePerGuest"⟩⟩, ⟨⟨"Rsvp.party.guest"⟩⟩, ⟨⟨"Person.name"⟩⟩, ⟨⟩⟩
   match (Flow.run taggedAlgebra (getParty.flowWithResources wrong (Scope := Unit) none party)).run store with
-  | .error (.unsupportedConstraint message) => check "wrong witness reaches the interpreter" (message.startsWith "witness Person used for Party")
+  | .error (.storage (.unsupportedConstraint message)) => check "wrong witness reaches the interpreter" (message.startsWith "witness Person used for Party")
   | _ => throw (IO.userError "FAIL: a mismatched witness was not observed")
   -- The api's typed endpoints carry the same operations.
   let (viaEndpoint, _) ← ok (LeanApi.Memory.command (api.rsvp.endpoint.operation.body (Scope := OpScope) asha ⟨party⟩) store)

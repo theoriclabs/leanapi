@@ -1,13 +1,14 @@
 import LeanDb.Model
 import LeanContract.Operation
+import LeanApi.Core.Capability
 
 /-! # The operation IR
 
 An operation (`Op ε α`, `ReadOp ε α`, `LeanApi.Core.Op`) is a `Flow`: the free monad over
-`RequestF`, plus a domain failure channel (`fail`) and decided checks (`check`, behind
-`require`). `RequestF` EMBEDS LeanDB's storage requests unchanged (`storage`, any
-`LeanDb.Model.StorageRequest`) and adds only the operation-level requests: the clock (`now`)
-and authentication (`hashPassword`, `verifyCredential`, `startSession`).
+`RequestF`, plus a domain failure channel (`fail`) and decided checks (`check`). `RequestF`
+EMBEDS LeanDB's storage requests unchanged (`storage`, any `LeanDb.Model.StorageRequest`) and
+adds only the operation-level requests: the clock (`now`), authentication (`hashPassword`,
+`verifyCredential`, `startSession`) and external work (`external`, `LeanApi.Core.Capability`).
 
 The resource family `Resources` extends LeanDB's `StorageResources` with one slot, `auth`: the
 session storage of a profile entity. Model code (`DB`, `Query`) is written against
@@ -68,6 +69,11 @@ inductive RequestF (resources : Resources) (Scope : Type) : Contract.OperationKi
       RequestF resources Scope .command (Option (Ref T))
   | startSession {T : Type} [Entity T] (storage : resources.entity T) (authentication : resources.auth storage)
       (profile : Ref T) : RequestF resources Scope .command Session
+  /-- External work of capability `C` (`External.run`). A command only: the runtime answers it
+  between the operation's snapshot reads and its writes, outside any transaction, so a query
+  cannot construct it. -/
+  | external {C : Type} [ExternalCap C] (request : ExternalCap.Request C) :
+      RequestF resources Scope .command (ExternalOutcome C)
 
 abbrev Request (Scope : Type) (kind : Contract.OperationKind) (A : Type)
     (resources : Resources := portableResources) := RequestF resources Scope kind A
@@ -175,6 +181,8 @@ structure NodeMetadata where
   failure : Option String := none
   fields : List String := []
   constraints : List String := []
+  /-- The capability of an `external` step. -/
+  capability : Option Lean.Name := none
   deriving Repr
 
 /-- A KDF step an operation can reach, keyed by the request input field it consumes, so the
@@ -193,6 +201,10 @@ structure FlowMetadata where
   nodes : List NodeMetadata := []
   establishesSession : Bool := false
   kdf : List KdfStep := []
+  /-- The external capabilities the operation calls (`f.uses`). -/
+  uses : List Lean.Name := []
+  /-- The progress type it streams while its external call runs, if it makes one. -/
+  progress : Option String := none
   deriving Repr
 
 /-- Exact watched entity names from the published flow, in first-use order. -/
@@ -212,6 +224,11 @@ structure Operation (kind : Contract.OperationKind) (Actor : Type → Type) (Inp
   bodyWithResources : {resources : Resources} → Requirements resources →
     {Scope : Type} → Actor Scope → Input → Flow kind Scope Error Output resources
   metadata : FlowMetadata
+  /-- What the operation streams while its external call runs (`f.Progress`); `Unit` when it
+  makes none. -/
+  Progress : Type := Unit
+  /-- The wire codec of its progress frames, when it streams any. -/
+  progressCodec : Option (Codec Progress) := none
 
 /-- The body at the portable family (in memory, `LeanApi.Core.Memory`). -/
 def Operation.body (operation : Operation kind Actor Input Output Error) :

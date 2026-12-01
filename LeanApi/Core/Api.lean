@@ -58,6 +58,10 @@ structure Endpoint (Input Error Output : Type) where
   bound : List (String × Lean.Json) := []
   queryParams : List Contract.Http.QueryParameter := []
   boundPathText : List (String × String) := []
+  /-- What a command streams while its external call runs (`f.Progress`); `Unit` otherwise. -/
+  Progress : Type := Unit
+  /-- The wire codec of its progress frames, when it streams any. -/
+  progressCodec : Option (Codec Progress) := none
 
 /-- An endpoint with its types erased, for serving, manifests and allowlists. -/
 structure AnyEndpoint where
@@ -130,9 +134,11 @@ def Endpoint.concretePath (endpoint : Endpoint I E O) : String :=
     | none => segment)
 
 def Endpoint.post (path : String) (operation : Operation .command A I O E) : Endpoint I E O :=
-  { kind := .command, Actor := A, operation, method := .post, path, pathParams := pathParameters path }
+  { kind := .command, Actor := A, operation, method := .post, path, pathParams := pathParameters path,
+    Progress := operation.Progress, progressCodec := operation.progressCodec }
 def Endpoint.get (path : String) (operation : Operation .query A I O E) : Endpoint I E O :=
-  { kind := .query, Actor := A, operation, method := .get, path, pathParams := pathParameters path }
+  { kind := .query, Actor := A, operation, method := .get, path, pathParams := pathParameters path,
+    Progress := operation.Progress, progressCodec := operation.progressCodec }
 
 def Endpoint.getQuery (path : String) (operation : Operation .query A I O E)
     (queryParams : QueryParameters path I) : Endpoint I E O :=
