@@ -2,6 +2,10 @@
   `multipart/form-data` (RFC 7578), for buffered bodies within the route's
   body limit. Parts carry their headers, `name`, optional `filename`, and
   bytes. Limits: at most `maxParts` parts; malformed input is `none`.
+
+  **Deprecated since 0.8.0** (Surface C; golden spec §4.2, docs/CANONICAL_API.md): new code
+  authors with `LeanApi.Core` and serves with `LeanApi.Native` (`app%`). Kept for existing
+  apps; removed in the next minor release.
 -/
 import LeanApi.Http.Extract
 
@@ -70,6 +74,7 @@ def parseMultipart (body : ByteArray) (boundary : String) (maxParts : Nat := 100
   return parts.toList
 
 /-- Extract all parts (422 at `body` on malformed multipart). -/
+@[deprecated "serve with `LeanApi.Native` (`app%`); see docs/CANONICAL_API.md" (since := "0.8.0")]
 def Extract.multipart : Extract (List Part) := fun r =>
   match multipartBoundary r with
   | none => .error [⟨"body", "expected multipart/form-data with a boundary"⟩]

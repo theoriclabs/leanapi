@@ -1,7 +1,14 @@
 import LeanApi.Publication.Application
 
 /-! ACL-matrix harness. Every (operation × caller) pair goes through the application's own
-transport, so the observed answer is the one a host would return. Tests issue the contexts. -/
+transport, so the observed answer is the one a host would return. Tests issue the contexts.
+
+**Deprecated since 0.8.0** (golden spec §4.2, docs/CANONICAL_API.md): audiences are checked when
+the `Api` compiles, and operations run in memory with `LeanApi.Memory`. Imported only inside
+`LeanApi.Publication`; removed in the next minor release. -/
+-- Internal uses of the deprecated harness below.
+set_option linter.deprecated false
+
 namespace LeanApi.Publication.Testing
 open Contract
 
@@ -66,6 +73,7 @@ def Expect.matches (expect : Expect) (result : CallResult WireResponse Empty) : 
     value == .str tag || (value.getObjValAs? String "tag").toOption == some tag
   | _, _ => false
 
+@[deprecated "audiences are checked by the `Api` declaration; run operations with `LeanApi.Memory`" (since := "0.8.0")]
 def runMatrix [Monad m] (app : Application m) (fixture : Fixture ρ)
     (cases : Array (AclCase ρ)) : m (Array (Failure ρ)) := do
   let mut failures := #[]
@@ -79,6 +87,7 @@ def runMatrix [Monad m] (app : Application m) (fixture : Fixture ρ)
 
 /-- Every approved operation × {anonymous, each role, another tenant}, judged by the declared
 minimums. An operation without a minimum must deny every role. -/
+@[deprecated "audiences are checked by the `Api` declaration; run operations with `LeanApi.Memory`" (since := "0.8.0")]
 def exhaustiveMatrix [Ord ρ] (app : Application m) (roles : List ρ)
     (minimums : OperationId → Option ρ) (sample : OperationId → Lean.Json) : Array (AclCase ρ) :=
   Id.run do

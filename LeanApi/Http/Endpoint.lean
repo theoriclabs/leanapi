@@ -1,6 +1,11 @@
 /-
   Typed endpoints (docs/ENDPOINTS.md).
 
+  **Surface C, deprecated for new code since 0.8.0** (golden spec §4.2,
+  docs/CANONICAL_API.md): `LeanApi.Api σ` and `api!` stay for existing apps and as the
+  foundation of the proved bridge (Surface B, `Http/DbEndpoint`); new code authors with
+  `LeanApi.Core` and serves with `LeanApi.Native` (`app%`). No new features land here.
+
   An endpoint is a plain function whose type is its specification:
 
     def editNote (me : Auth User) (id : Path NoteId) (rev : IfMatch Rev) (edit : Body NoteEdit) :

@@ -1,13 +1,22 @@
 import LeanApi.Publication.Binding
 
 /-! Reusable access rules. Each carries the description published under `metadata.describePolicy`,
-so reviewers and clients see the intended rule, not only its effect. -/
+so reviewers and clients see the intended rule, not only its effect.
+
+**Deprecated since 0.8.0** (golden spec §4.2, docs/CANONICAL_API.md): access is declared by an
+`Api` entry's audience (`publish`/`post`/`get <audience>`) and by the operation's own actor and
+rules (`Rule`, `validate`), not by binding policies. Imported only inside `LeanApi.Publication`;
+removed in the next minor release. -/
+-- Internal uses of the deprecated combinators below.
+set_option linter.deprecated false
+
 namespace LeanApi.Publication.Policy
 open Contract
 
 variable {m : Type → Type} {Read : Type → Type} {operation : Operation kind Input Output Error}
 
 /-- Any principal issued by the trusted host. -/
+@[deprecated "declare the audience on the api entry (`post .authenticated \"/p\" f`)" (since := "0.8.0")]
 def authenticated [Pure m] : Rule m Read operation where
   policy context _ _ := pure <| if context.principal.isSome then .ok () else .error .unauthenticated
   describePolicy := "authenticated"
@@ -17,6 +26,7 @@ resource through the capability. A missing role (no membership, or no resource) 
 `onMissing`, so probes cannot separate the two cases; when the response must stay uniform with
 other failures, let `roleOf` answer `some` for existing members and route existence to the
 handler's typed `notFound` instead. -/
+@[deprecated "enforce the role with a `Rule` in the operation (`validate`)" (since := "0.8.0")]
 def requireRole [Monad m] [Ord ρ] [ToString ρ] (minimum : ρ)
     (roleOf : RequestContext → ReadCapability m Read → Input → m (Option ρ))
     (onMissing : CallError Empty := .forbidden) : Rule m Read operation where
@@ -66,6 +76,7 @@ def AtLeast.mk? [LE ρ] [DecidableRel (· ≤ · : ρ → ρ → Prop)] (min rol
   if h : min ≤ role then some ⟨role, h⟩ else none
 
 /-- Same workhorse as `requireRole`, but the handler receives `AtLeast` evidence. -/
+@[deprecated "enforce the role with a `Rule` in the operation (`validate`)" (since := "0.8.0")]
 def requireAtLeast [Monad m] [LE ρ] [DecidableRel (· ≤ · : ρ → ρ → Prop)] [ToString ρ]
     (minimum : ρ)
     (roleOf : RequestContext → ReadCapability m Read → Input → m (Option ρ))

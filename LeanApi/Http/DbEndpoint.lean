@@ -1,6 +1,10 @@
 /-
   Endpoints over LeanDB programs (LAPI-02).
 
+  **Surface B, kept as the proved bridge** (golden spec §4.2, docs/CANONICAL_API.md):
+  `LeanApi.DbApi` carries the proofs (`Http/DbContract`) of apps that need them; it is not
+  where new apps start (`LeanApi.Core` + `LeanApi.Native`), and no new features land here.
+
   A handler may end in a LeanDB read program instead of an in-memory
   effect:
 

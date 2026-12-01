@@ -21,6 +21,11 @@
   `referrers`). So an isolation
   proof that goes through the default answer never needs the payload to be
   visible to the caller, and one that goes through a wrapper does.
+
+  **Deprecated for new code since 0.8.0** (Surface C toolkit; golden spec §4.2,
+  docs/CANONICAL_API.md): an `app%` operation's declared conflicts come back as values of its
+  closed error type. Kept because the proved bridge (Surface B, `Http/DbEndpoint`,
+  `Http/DbContract`) answers with these defaults; removed with it.
 -/
 import LeanApi.Http.DbEndpoint
 
