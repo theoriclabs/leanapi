@@ -1,4 +1,4 @@
-import LeanContract.Operation
+import LeanContract.CallFailure
 
 /-! # The reply envelope of coordination decision 5 (NEW; no default switched)
 
@@ -55,6 +55,41 @@ def Framework.status : Framework → Nat
 
 def Framework.ofCode? (code : String) : Option Framework :=
   [Framework.unauthorized, .forbidden, .badRequest, .notFound, .conflict, .tooManyRequests, .unavailable, .internal].find? (·.code == code)
+
+/-- The response header carrying the precise code behind a framework class
+(`{"error": "unavailable"}` at `503` with `x-leanapp-error: storage.version_ahead`). -/
+def errorCodeHeader : String := "x-leanapp-error"
+
+/-- The shared channel failure a framework reply denotes, given the precise code of the
+`x-leanapp-error` header when the client can read it. Mirrors `FRAMEWORK` in `Fetch.mjs`.
+The header only refines two classes: `unavailable` with `storage.version_ahead` is
+`.versionAhead`, and `conflict` with `request.cancelled` is `.cancelled` (the server saw the client
+go). Without a header, every class keeps the failure it has always had. -/
+def Framework.failure (failure : Framework) (code? : Option String := none) : CallFailure :=
+  match failure with
+  | .unauthorized => .unauthenticated
+  | .forbidden => .forbidden
+  | .badRequest => .protocol "request.bad_request"
+  | .notFound => .protocol "operation.not_found"
+  | .conflict => if code? == some cancelledCode then .cancelled else .protocol "request.conflict"
+  | .tooManyRequests => .protocol "request.rate_limited"
+  | .unavailable => if code? == some versionAheadCode then .versionAhead else .transport "server.unavailable"
+  | .internal => .protocol "server.internal"
+
+/-- A framework reply is version-ahead only as `503 unavailable` with the `storage.version_ahead`
+code: a `500` (`internal`, e.g. `storage.corrupt`) or any other class never is. -/
+theorem Framework.failure_eq_versionAhead {failure : Framework} {code? : Option String}
+    (h : failure.failure code? = .versionAhead) :
+    failure = .unavailable ∧ code? = some versionAheadCode ∧ failure.status = versionAheadStatus := by
+  cases failure <;> simp [Framework.failure] at h
+  · -- conflict: neither branch is version-ahead.
+    split at h <;> cases h
+  · exact ⟨rfl, h, rfl⟩
+
+/-- Without the header, the classification is the one clients have always seen. -/
+theorem Framework.failure_none (failure : Framework) :
+    failure.failure none ≠ .versionAhead ∧ failure.failure none ≠ .cancelled := by
+  cases failure <;> simp [Framework.failure, cancelledCode, versionAheadCode]
 
 /-- A decoded reply: the output, a typed domain error, or a framework failure. -/
 inductive Reply (Error Output : Type) where

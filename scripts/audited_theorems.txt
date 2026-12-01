@@ -353,3 +353,10 @@ Scheduling.Policies Scheduling.project_list_eq_freeBusy
 TeamsDemo.Rules TeamsDemo.ref_beq_iff
 TeamsDemo.Rules TeamsDemo.sees_iff_same_team
 LeanApiTests.PropsKernel Tests.PropsKernel.counter_capped
+# LC-1 (THE-289): shared channel failures (`503 storage.version_ahead`, cancellation)
+LeanContract.CallFailure Contract.CallFailure.ofCallError?_toCallError
+LeanContract.CallFailure Contract.CallFailure.ofHost?_kind_code
+LeanContract.CallFailure Contract.CallFailure.ofCallError?_versionAhead
+LeanContract.Envelope Contract.Envelope.Framework.failure_eq_versionAhead
+LeanContract.Envelope Contract.Envelope.Framework.failure_none
+LeanContract.Browser Contract.Browser.frameworkError_ofHost?

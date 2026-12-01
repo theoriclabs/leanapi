@@ -3,6 +3,7 @@ import TestsCore.LoansRun
 import TestsCore.ContractsRun
 import TestsCore.Envelope
 import TestsCore.SimAppRun
+import TestsCore.ContractFailures
 
 /-! `leanapi_core_tests`: the `LeanApi.Core` checks that run. The compile-time checks
 (`#guard`, `#guard_msgs`) ran when these modules were built. -/
@@ -13,4 +14,5 @@ def main : IO Unit := do
   PostPart1Run.main
   LoansRun.main
   SimAppRun.main
+  ContractFailures.main
   IO.println "PASS leanapi_core_tests"
