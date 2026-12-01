@@ -23,20 +23,23 @@ binding (`inputFromRequest`) and the reply (`resultReplyAt`) are the SQLite runt
   rechecked against the live credential), and the session row is inserted. Cookies and the
   token-mode body leave only after commit.
 * **Faults.** A read that meets a `deriving Versioned` value written by a newer binary
-  (`DbFault.isVersionAhead`) answers `503 storage.version_ahead` with `Retry-After`, never
-  `500 storage.corrupt` (DDD v2 golden spec, section 2.2). Other faults keep the shared
-  mapping (`databaseReplyAt`).
-* **External work** (`External.run`) fails closed (`external.unsupported`) until the
-  three-phase runtime (THE-288) layers on these algebras. -/
+  (`DbFault.isVersionAhead`) answers `503 storage.version_ahead` with `Retry-After`
+  (`Contract.CallError.versionAhead`, through the shared `faultError`), never
+  `500 storage.corrupt` (DDD v2 golden spec, section 2.2), exactly as on SQLite.
+* **External work** (`External.run`) runs in three phases on these algebras
+  (`LeanApi.Native.External`): the flow's reads in one read-only snapshot, the call outside any
+  transaction, then the rest in one transaction. Inside a transaction the call is refused
+  (`op.write_before_external`). -/
 namespace LeanApi.Native
 open LeanApi LeanApi.Core LeanDb LeanDb.Model
 
 /-! ## Faults -/
 
-/-- `503 storage.version_ahead`, retryable: the row was written by a newer binary (a rolling
-deploy or a rollback). The body carries no infrastructure detail. -/
+/-- `503 storage.version_ahead` (`Contract.CallError.versionAhead`), retryable: the row was
+written by a newer binary (a rolling deploy or a rollback). The body carries no infrastructure
+detail. SQLite answers the same reply (`databaseReplyAt`, through `faultError`). -/
 def versionAheadReply (format : BodyFormat) (codecs : Contract.Http.Codecs) : Res :=
-  (failureReply format codecs (Native.fault (Error := Empty) "storage.version_ahead" 503)).setHeader
+  (failureReply format codecs (Contract.CallError.versionAhead : Contract.CallError Empty)).setHeader
     "retry-after" "1"
 
 /-- A PostgreSQL infrastructure fault, as the route answers it: a version-ahead read is the
@@ -101,8 +104,9 @@ def postgresCommandAlgebra {s Scope E} [IsSchema s] (env : Env) (ttl : Nat := 86
         match ← ExceptT.lift (store.startSessionProgram (E := E) (Scope := Scope) env prepared.session subject ttl) with
         | .error error => throw error
         | .ok () => pure (Ontology.Trusted.session subject)
-    -- TODO(THE-288): the three-phase external runtime (`ExternalImpl`); fail closed until then.
-    | @RequestF.external _ _ _ _ _ => throw (fault "external.unsupported" : Contract.CallError E)
+    -- The call runs between the snapshot and the transaction (`LeanApi.Native.External`);
+    -- reaching it inside the transaction means a write came first.
+    | @RequestF.external _ _ _ _ _ => throw (fault "op.write_before_external" : Contract.CallError E)
 
 /-! ## Actors -/
 

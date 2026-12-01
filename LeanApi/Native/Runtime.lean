@@ -1,12 +1,15 @@
 import LeanApi.Native.Postgres
 import LeanApi.Native.Native
+import LeanApi.Native.External
 
 /-! # Native assembly: one publication, two backends
 
 Each published operation carries its SQLite program (`Published.runWith`) and its PostgreSQL
 endpoint (`Published.postgres`, `LeanApi.Native.Postgres`), built from the same operation,
 requirements, route binding and actor dictionary. `Application.routes` serves the former,
-`Application.routesPostgres` the latter (`LeanApi.Native.PostgresApp`). -/
+`Application.routesPostgres` the latter (`LeanApi.Native.PostgresApp`). A command that calls
+`External.run` runs in three phases on both (`LeanApi.Native.External`), with the
+implementations `app%` bound for the capabilities it uses (`externals`). -/
 
 namespace LeanApi.Native
 open LeanApi LeanDb LeanDb.Model LeanApi.Core
@@ -94,10 +97,14 @@ def prepareAuthored {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity Pr
           match ← (Flow.run (probeAlgebra env) (operation.bodyWithResources requirements actor input)).run with
           | .error probe => return .ok probe
           | .ok _ => return .ok .stop
-      let found ← match ← context.dc.read (Read.runPrepared (do context.fresh) probe) with
+      -- The SQLite probe; an app served on PostgreSQL prepares with `preparePostgres`.
+      let some dc := context.dc | return .error (Native.fault "storage.unavailable")
+      let found ← match ← dc.read (Read.runPrepared (do context.fresh) probe) with
         | .error .busy => return .error (Native.fault "storage.busy" 503)
         | .error .stopped | .ok (.error _) => return .error (Native.fault "storage.unavailable")
-        | .ok (.ok (.error fault)) => return .error (Native.fault (if fault matches .corruption _ then faultCode fault else "storage.unavailable") (faultStatusOf fault))
+        | .ok (.ok (.error fault)) =>
+          return .error (if fault matches .corruption _ then faultError fault
+            else Native.fault "storage.unavailable" (faultStatusOf fault))
         | .ok (.ok (.ok (.error error))) => return .error error
         | .ok (.ok (.ok (.ok probe))) => pure probe
       let (profile, stored) := match found with
@@ -137,12 +144,20 @@ def assembleAuthoredAt {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity
       (authoredCommandPostgresAt context codecs binding operation requirements)
 
 /-- Publish a generated command at an explicit route (see `route_binding%`). Operations that
-reach KDF steps or start a session take the prepared path. -/
+call `External.run` run in three phases with the implementations in `externals`; operations
+that reach KDF steps or start a session take the prepared path. (An operation that does both
+fails closed: its KDF steps have no preparation, `auth.preparation_required`.) -/
 def assembleCommandAt {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity Profile]
     [actorContext : Native.ActorContext Actor Profile] (context : Context s Profile) (codecs : Contract.Http.Codecs)
     (binding : RouteBinding) (operation : LeanApi.Core.Operation .command Actor I O E)
-    (requirements : operation.Requirements (Native.resources s)) : Published s :=
-  if operation.metadata.kdf.isEmpty && !operation.metadata.establishesSession then
+    (requirements : operation.Requirements (Native.resources s))
+    (externals : List ExternalBinding := []) : Published s :=
+  if !operation.metadata.uses.isEmpty then
+    (stagedCommandAt codecs binding operation requirements
+      (fun env req => resolveRead (Actor := Actor) context env req true) (resolveCommand (Actor := Actor) context)
+      externals).withPostgres
+        (stagedCommandPostgresAt codecs binding operation requirements (PostgresActor.ofContext context) externals)
+  else if operation.metadata.kdf.isEmpty && !operation.metadata.establishesSession then
     (publishCommandWithResourcesAt codecs operation requirements (resolveCommand (Actor := Actor) context)
       (fun env => Native.commandAlgebra env) (fun _ => 422) binding).withPostgres
         (commandPostgresAt codecs binding operation requirements (PostgresActor.ofContext context))
@@ -180,10 +195,17 @@ def requireNoAccounts (operation : LeanApi.Core.Operation k Actor I O E) : Ontol
     (params := [("operation", operation.contract.identity.namespaceName ++ "." ++ operation.contract.identity.name)]))
 
 /-- Publish a command of an app with no accounts at an explicit route: no actor to resolve, no
-Origin or CSRF check, presented credentials ignored. -/
+Origin or CSRF check, presented credentials ignored. A command that calls `External.run` runs in
+three phases with the implementations in `externals`. -/
 def assemblePublicCommandAt {s I O E} [IsSchema s] (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : LeanApi.Core.Operation .command (fun _ => Unit) I O E)
-    (requirements : operation.Requirements (Native.resources s)) : Published s :=
+    (requirements : operation.Requirements (Native.resources s))
+    (externals : List ExternalBinding := []) : Published s :=
+  if !operation.metadata.uses.isEmpty then
+    (stagedCommandAt codecs binding operation requirements (fun _ _ => Read.pure (.ok ()))
+      (fun _ _ => pure ()) externals).withPostgres
+        (stagedCommandPostgresAt codecs binding operation requirements PostgresActor.none externals)
+  else
   (publishCommandWithResourcesAt codecs operation requirements (fun _ _ => pure ())
     (fun env => Native.commandAlgebra env) (fun _ => 422) binding).withPostgres
       (publicCommandPostgres codecs binding operation requirements)

@@ -3,7 +3,8 @@ import LeanApi.Native.App
 /-! # Serving an app on PostgreSQL
 
 `app%` publications carry a PostgreSQL endpoint next to their SQLite program
-(`LeanApi.Native.Runtime`), for apps with and without accounts. This module serves them:
+(`LeanApi.Native.Runtime`), for every kind of app: with accounts (`NativeApp`), with a gateway
+(`GatewayApp`) and with neither (`PublicApp`). This module serves them:
 
 ```lean
 def main (args : List String) : IO UInt32 :=
@@ -11,10 +12,12 @@ def main (args : List String) : IO UInt32 :=
                                           readOnly := ["reference"] })
 ```
 
-With `LEANAPP_POSTGRES_URL` (or `--postgres-url`) set, `mainPostgres` serves on PostgreSQL
-(`migrate --check` / `migrate` run LeanDB's PostgreSQL gate; for a partitioned schema `migrate`
-verifies each partition, and `migrate --check` is refused); without it, it is the app's
-SQLite `main`. In order, a PostgreSQL server:
+With `LEANAPP_POSTGRES_URL` (or `--postgres-url`) set, `main` and `mainPostgres` serve on
+PostgreSQL (`migrate --check` / `migrate` run LeanDB's PostgreSQL gate; for a partitioned schema
+`migrate` verifies each partition, and `migrate --check` is refused); without it, they serve on
+SQLite. `main` uses the default `PostgresConfig`; `mainPostgres` takes the app's (its partitions,
+read-only URL and observable entities). A PostgreSQL app opens no SQLite handle: its `Context`
+has no `dc`. In order, a PostgreSQL server:
 
 1. **Verifies every schema at startup** (`PostgresServer.verify`). An unpartitioned model
    schema goes through LeanDB's migration gate in the server's schema. A partitioned one
@@ -181,17 +184,6 @@ def close (server : PostgresServer) : IO Bool := do
 
 end PostgresServer
 
-/-- A SQLite connection set that serves nothing, for the `Context` of an app served on
-PostgreSQL: an in-memory database whose workers are already stopped, so a request routed to
-SQLite by mistake fails closed (`stopped`) instead of reaching a real database. -/
-private def detachedConns : IO DbConns := do
-  let conn ← match ← LeanDb.openDbRaw ":memory:" with
-    | .ok conn => pure conn
-    | .error error => throw (IO.userError s!"detached SQLite handle: {error}")
-  let worker ← Worker.start 1
-  worker.stop
-  return { writer := { worker, conn }, readers := #[], next := ← IO.mkRef 0 }
-
 private def postgresUrl (config : AppConfig) : IO String :=
   match config.postgresUrl with
   | some url => pure url
@@ -219,6 +211,12 @@ private def logPoolDrained (complete : Bool) : IO Unit := do
   unless complete do
     IO.eprintln (Lean.Json.mkObj [("event", .str "leanapi.postgres.drained"), ("complete", .bool false)]).compress
 
+/-- Serve on SQLite until SIGTERM/SIGINT, then drain: the transport, the request pool, then the
+SSE producers (streams and commands still making an external call), as on PostgreSQL. -/
+def serveSqlite (service : Service) (config : AppConfig) (drainTimeoutMs : Nat := 10000) : IO Unit := do
+  LeanApi.serve service { host := config.host, port := config.port, drainTimeoutMs }
+  logDrained (← LeanApi.Http.sseStreams.drain drainTimeoutMs (stopAdmitting := false))
+
 /-- `migrate` / `migrate --check` of a partitioned schema on PostgreSQL (LeanDB's migration gate
 is not partition-aware): `migrate` runs the startup verification of every partition;
 `migrate --check` is refused rather than checking the wrong schema. `none`: not handled here. -/
@@ -244,8 +242,9 @@ def partitionedMigrate? (s : Type) [IsSchema s] (config : AppConfig) (postgres :
 /-! ## Apps with accounts -/
 
 /-- Verify the schemas, open the pool, build the exact publication over a `Context` whose
-session storage is answered by PostgreSQL, and run `k` with the service; then close
-gracefully. Tests drive the service in process; `servePostgres` listens with it. -/
+session storage is answered by PostgreSQL (and which has no SQLite connections), and run `k`
+with the service; then close gracefully. Tests drive the service in process; `servePostgres`
+listens with it. -/
 def NativeApp.withPostgres {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
     (app : NativeApp s Profile) (config : AppConfig) (postgres : PostgresConfig := {})
     (k : Context s Profile → Service → IO α) : IO α := do
@@ -259,13 +258,11 @@ def NativeApp.withPostgres {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile
   PostgresServer.verify s url postgres app.migrations
   let observe := !(postgres.publicEntities.isEmpty && postgres.authenticatedEntities.isEmpty)
   let server ← PostgresServer.open url postgres observe
-  let dc ← detachedConns
   let fresh := clock config.clockFile
   try
     let context : Context s Profile := {
       profile := app.profile
       store := app.store
-      dc
       cookies
       fresh
       dummyHash
@@ -281,7 +278,6 @@ def NativeApp.withPostgres {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile
       k context (routerService (withPages routes (app.pages context)) publication.bodyFormat codecs)
   finally
     logPoolDrained (← server.close)
-    dc.close
 
 /-- Serve an app with accounts on PostgreSQL until SIGTERM/SIGINT, then drain: the transport,
 the request pool, the SSE producers, the invalidation feed and the connection pool. -/
@@ -300,8 +296,22 @@ def NativeApp.mainPostgres {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile
   if let some code ← partitionedMigrate? s config postgres app.migrations args then return code
   runApp s app.migrations app.emitClient
     (fun config => if config.postgresUrl.isSome then app.servePostgres config postgres
-      else app.withService config fun _ service => LeanApi.serve service { host := config.host, port := config.port })
-    args config (supportsPostgres := true)
+      else app.withService config fun _ service => serveSqlite service config postgres.drainTimeoutMs)
+    args config
+
+/-- The app executable: on PostgreSQL when `LEANAPP_POSTGRES_URL` (or `--postgres-url`) is set
+(with the default `PostgresConfig`; `mainPostgres` takes the app's own), otherwise on SQLite.
+`migrate --check` / `migrate` run the chosen backend's gate. -/
+def NativeApp.main {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
+    (app : NativeApp s Profile) (args : List String) (config : AppConfig := {}) : IO UInt32 :=
+  app.mainPostgres args config
+
+/-- A `main : IO Unit` (no arguments) still gets the startup gate and exits with the
+gate's code on refusal. The `migrate` commands need `main (args)` with `NativeApp.main`. -/
+def NativeApp.serve {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
+    (app : NativeApp s Profile) (config : AppConfig := {}) : IO Unit := do
+  let code ← app.main [] config
+  unless code == 0 do IO.Process.exit code.toUInt8
 
 /-! ## Apps with no accounts -/
 
@@ -337,8 +347,23 @@ def PublicApp.mainPostgres {s} [IsSchema s] (app : PublicApp s) (args : List Str
   if let some code ← partitionedMigrate? s config postgres app.migrations args then return code
   runApp s app.migrations app.emitClient
     (fun config => if config.postgresUrl.isSome then app.servePostgres config postgres
-      else app.withService config fun service => LeanApi.serve service { host := config.host, port := config.port })
-    args config (supportsPostgres := true)
+      else app.withService config fun service => serveSqlite service config postgres.drainTimeoutMs)
+    args config
+
+/-- The executable on either backend (see `NativeApp.main`). -/
+def PublicApp.main {s} [IsSchema s] (app : PublicApp s) (args : List String) (config : AppConfig := {}) : IO UInt32 :=
+  app.mainPostgres args config
+
+def PublicApp.serve {s} [IsSchema s] (app : PublicApp s) (config : AppConfig := {}) : IO Unit := do
+  let code ← app.main [] config
+  unless code == 0 do IO.Process.exit code.toUInt8
+
+/-- The `Std.Http` handler of an app with no accounts served on PostgreSQL, for a host that owns
+its own listener: `k` receives it while the backend is open. -/
+def PublicApp.postgresAppHandler {s} [IsSchema s] (app : PublicApp s) (config : AppConfig)
+    (postgres : PostgresConfig := {}) (k : (Std.Http.Request Std.Http.Body.Stream →
+      Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any)) → IO α) : IO α :=
+  app.withPostgres config postgres fun service => k service.handler
 
 /-- The `Std.Http` handler of an app with accounts served on PostgreSQL, for a host that owns
 its own listener: `k` receives it (and the context) while the backend is open. -/
@@ -347,5 +372,73 @@ def NativeApp.postgresAppHandler {s Profile} [IsSchema s] [LeanDb.Model.Entity P
     (k : Context s Profile → (Std.Http.Request Std.Http.Body.Stream →
       Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any)) → IO α) : IO α :=
   app.withPostgres config postgres fun context service => k context service.handler
+
+/-! ## Apps with a gateway -/
+
+/-- The invalidation allowlist of a gateway request: `entities` when the gateway verified a
+signed-in user (`GatewayConfig.verify`), otherwise 401. -/
+def gatewayEntities (gateway : GatewayConfig) (entities : List String) (req : Req) :
+    IO (Except LeanApi.Problem (List String)) :=
+  pure (match gateway.verify req with
+    | .ok (some _) => .ok entities
+    | _ => .error (LeanApi.Problem.make 401))
+
+/-- `NativeApp.withPostgres` for an app whose users sign in at a gateway: the gateway's identity
+comes from each request (`gateway`), so there is no session storage; signed-in clients observe
+`postgres.authenticatedEntities` on `/_lean/events`. -/
+def GatewayApp.withPostgres {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig)
+    (gateway : GatewayConfig) (postgres : PostgresConfig := {}) (k : Service → IO α) : IO α := do
+  let url ← postgresUrl config
+  let codecs ← contractCodecs
+  PostgresServer.verify s url postgres app.migrations
+  match app.build gateway codecs with
+  | .error errors => throw (IO.userError
+      s!"app publication assembly failed: {errors.toList.map fun error => (error.code, error.params)}")
+  | .ok publication =>
+    let observe := !(postgres.publicEntities.isEmpty && postgres.authenticatedEntities.isEmpty)
+    let server ← PostgresServer.open url postgres observe
+    try
+      let invalidations := server.feed.map fun feed =>
+        postgresInvalidations feed postgres.publicEntities (gatewayEntities gateway postgres.authenticatedEntities)
+      let routes ← postgresRoutes publication server (clock config.clockFile) invalidations
+      k (routerService (withPages routes app.pages) publication.bodyFormat codecs)
+    finally
+      logPoolDrained (← server.close)
+
+/-- Serve a gateway app on PostgreSQL until SIGTERM/SIGINT, then drain gracefully. -/
+def GatewayApp.servePostgres {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig)
+    (gateway : GatewayConfig) (postgres : PostgresConfig := {}) : IO Unit :=
+  app.withPostgres config gateway postgres fun service => do
+    LeanApi.serve service { host := config.host, port := config.port, drainTimeoutMs := postgres.drainTimeoutMs }
+    logDrained (← LeanApi.Http.sseStreams.drain postgres.drainTimeoutMs (stopAdmitting := false))
+
+/-- A gateway app's executable on either backend (see `NativeApp.mainPostgres`). The gateway
+configuration's secret may come from `LEANAPP_GATEWAY_SECRET`. -/
+def GatewayApp.mainPostgres {s A} [IsSchema s] (app : GatewayApp s A) (args : List String)
+    (config : AppConfig := {}) (gateway : GatewayConfig := {}) (postgres : PostgresConfig := {}) : IO UInt32 := do
+  let gateway ← gateway.configure
+  if let some code ← partitionedMigrate? s config postgres app.migrations args then return code
+  runApp s app.migrations app.emitClient
+    (fun config => if config.postgresUrl.isSome then app.servePostgres config gateway postgres
+      else app.withService config gateway fun service => serveSqlite service config postgres.drainTimeoutMs)
+    args config
+
+/-- The executable on either backend (see `NativeApp.main`). -/
+def GatewayApp.main {s A} [IsSchema s] (app : GatewayApp s A) (args : List String)
+    (config : AppConfig := {}) (gateway : GatewayConfig := {}) : IO UInt32 :=
+  app.mainPostgres args config gateway
+
+def GatewayApp.serve {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig := {})
+    (gateway : GatewayConfig := {}) : IO Unit := do
+  let code ← app.main [] config gateway
+  unless code == 0 do IO.Process.exit code.toUInt8
+
+/-- The `Std.Http` handler of a gateway app served on PostgreSQL, for a host that owns its own
+listener: `k` receives it while the backend is open. -/
+def GatewayApp.postgresAppHandler {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig)
+    (gateway : GatewayConfig) (postgres : PostgresConfig := {})
+    (k : (Std.Http.Request Std.Http.Body.Stream →
+      Std.Async.ContextAsync (Std.Http.Response Std.Http.Body.Any)) → IO α) : IO α :=
+  app.withPostgres config gateway postgres fun service => k service.handler
 
 end LeanApi.Native

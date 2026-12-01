@@ -58,10 +58,27 @@ binary wrote (`storage.version_ahead`: this process is behind, not the data corr
 def faultStatusOf (fault : DbFault) : Nat :=
   if fault.isVersionAhead then 503 else faultStatus fault
 
+/-- A database fault as the typed framework failure every backend answers it with: a row a newer
+binary wrote is `Contract.CallError.versionAhead` (`503 storage.version_ahead`, the channel
+failure `Fetch.mjs` decodes as `versionAhead`); any other fault is the protocol failure of its
+public code (`faultCode`) at its status (`faultStatusOf`). SQLite and PostgreSQL routes, the
+probe of an authored command and the phases of a command with an external call all map faults
+through here. -/
+def faultError (fault : DbFault) : CallError ε :=
+  if fault.isVersionAhead then Contract.CallError.versionAhead
+  else .protocol ⟨faultCode fault, some (faultStatusOf fault), ""⟩
+
+/-- A `503` (locking, a version-ahead row) is retryable: `Retry-After: 1`. -/
+private def retryable (status : Nat) (reply : Res) : Res :=
+  if status == 503 then reply.setHeader "retry-after" "1" else reply
+
 /-- Infrastructure detail never enters a public envelope. Locking remains retryable. -/
 def databaseReply (fault : DbFault) : Res :=
-  let res := privateReply (Res.json (Contract.Http.protocolResponse (faultCode fault)) (faultStatusOf fault))
-  if faultStatusOf fault == 503 then res.setHeader "retry-after" "1" else res
+  match (faultError fault : CallError Empty) with
+  | .protocol error =>
+    let status := error.status.getD 500
+    retryable status (privateReply (Res.json (Contract.Http.protocolResponse error.code) status))
+  | _ => retryable 500 (privateReply (Res.json (Contract.Http.protocolResponse (faultCode fault)) 500))
 
 /-- The framework class of a failure (decision 5), with its precise code for the
 `x-leanapp-error` header. The body never carries infrastructure detail. -/
@@ -99,8 +116,7 @@ def failureReply (format : BodyFormat) (codecs : Contract.Http.Codecs) (error : 
 def databaseReplyAt (format : BodyFormat) (fault : DbFault) : Res :=
   match format with
   | .envelope => databaseReply fault
-  | .plain => envelopeFailure (.protocol ⟨faultCode fault,
-      some (if faultStatusOf fault == 503 then 503 else 500), ""⟩ : CallError Empty)
+  | .plain => retryable (faultStatusOf fault) (envelopeFailure (faultError fault : CallError Empty))
 
 /-- Status policy and codecs are paired with their operation before erasure. -/
 def resultReplyAt (format : BodyFormat) (codecs : Contract.Http.Codecs) (operation : Operation kind Input Output Error)
@@ -352,6 +368,23 @@ def inputFromRequest (codecs : Contract.Http.Codecs) (binding : RouteBinding)
 abbrev PostgresEndpoint := LeanDb.Postgres.Pool → IO Env → Req →
   Option LeanApi.Http.RevisionSource → IO (Except DbFault Res)
 
+/-- How a publication reaches SQLite while it answers one request: the app's executor at the
+effect a program declares (a read snapshot, or one writer transaction), and a read snapshot that
+returns any value. A command with an external call needs both: its snapshot reads return the
+rest of the command, which runs the call outside the snapshot and then one writer transaction. -/
+structure SqliteAccess (s : Type) [IsSchema s] where
+  execute : (effect : Effect) → (Env → DbProg s effect) → IO (Except DbFault Res)
+  read : {α : Type} → (Env → Read s α) → IO (Except DbFault α)
+
+/-- One read snapshot on a reader connection, the environment sampled inside it. -/
+def SqliteAccess.snapshot {s : Type} [IsSchema s] (dc : DbConns) (fresh : IO Env) {α : Type}
+    (program : Env → Read s α) : IO (Except DbFault α) := do
+  match ← dc.read (Read.runPrepared (s := s) (do fresh) program) with
+  | .error .busy => return .error (.locking "reader queue full")
+  | .error .stopped => return .error (.io "reader stopped")
+  | .ok (.error error) => return .error (DbFault.ofDbError error)
+  | .ok (.ok result) => return result
+
 /-- A checked publication. The constructor is private: raw handlers need the explicit
 `TrustedAdapter` entry point. Importing a storage entity does not export any route. -/
 structure Published (s : Type) [IsSchema s] where
@@ -362,8 +395,8 @@ structure Published (s : Type) [IsSchema s] where
   /-- The one HTTP entry that reaches this operation. -/
   route : RouteBinding
   /-- Preparation in continuation form: Read/Txn live in Type 1 and cannot be
-  returned inside Type-0 IO. The continuation admits the prepared native program. -/
-  runWith : Req → ((Env → DbProg s effect) → IO (Except DbFault Res)) →
+  returned inside Type-0 IO. `SqliteAccess` admits the prepared native programs. -/
+  runWith : Req → SqliteAccess s →
     (revisions : Option LeanApi.Http.RevisionSource := none) → IO (Except DbFault Res)
   cachePolicy : LeanApi.Core.CachePolicy := .privateNoStore
   progressSchema : Option WireSchema := none
@@ -398,7 +431,7 @@ def queryAt (codecs : Contract.Http.Codecs) (operation : Operation .query Input 
     (status : Error → Nat) (binding : RouteBinding)
     (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
   ⟨⟨operation.describe, binding.publicHttp, metadata⟩, Contract.Http.ErrorStatus.ofOperation operation status, .reads,
-    binding, fun req run _ => run fun env => match inputFromRequest codecs binding operation req with
+    binding, fun req access _ => access.execute .reads fun env => match inputFromRequest codecs binding operation req with
       | .error response => pure response
       | .ok input => resultReplyAt binding.format codecs operation status <$> handler env req input,
     .privateNoStore, none, none⟩
@@ -416,11 +449,12 @@ def cachedQueryAt (codecs : Contract.Http.Codecs)
     effect := .reads
     route := binding
     cachePolicy := policy
-    runWith := fun req run revisions => do
+    runWith := fun req access revisions => do
       match inputFromRequest codecs binding operation.contract req with
       | .error response => return .ok response
       | .ok input =>
-        let project := run fun env => resultReplyAt binding.format codecs operation.contract status <$> handler env input
+        let project := access.execute .reads fun env =>
+          resultReplyAt binding.format codecs operation.contract status <$> handler env input
         if binding.method != .get || (req.method != .get && req.method != .head) then return ← project
         return ← LeanApi.Http.cacheQuery policy revisions operation.contract.identity
           (operation.contract.inputCodec.encode input) readEntities req project }
@@ -439,7 +473,7 @@ def commandAt (codecs : Contract.Http.Codecs) (operation : Operation .command In
     (status : Error → Nat) (binding : RouteBinding)
     (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
   ⟨⟨operation.describe, binding.publicHttp, metadata⟩, Contract.Http.ErrorStatus.ofOperation operation status, .writes,
-    binding, fun req run _ => run fun env => match inputFromRequest codecs binding operation req with
+    binding, fun req access _ => access.execute .writes fun env => match inputFromRequest codecs binding operation req with
       | .error response => .pure response
       | .ok input => .bind
           (Txn.mapErr (fun error => resultReplyAt binding.format codecs operation status (.error error)) (handler env req input))
@@ -473,13 +507,13 @@ def preparedCommandAt (codecs : Contract.Http.Codecs)
     errorStatus := Contract.Http.ErrorStatus.ofOperation operation status,
     effect := .writes,
     route := binding,
-    runWith := fun req run _ => do
+    runWith := fun req access _ => do
       match inputFromRequest codecs binding operation req with
       | .error response => return .ok response
       | .ok input =>
         match ← prepare req input with
         | .error error => return .ok (resultReplyAt binding.format codecs operation status (.error error))
-        | .ok prepared => run (fun env {Scope : Type} => Txn.bind
+        | .ok prepared => access.execute .writes (fun env {Scope : Type} => Txn.bind
             (Txn.mapErr (fun error => resultReplyAt binding.format codecs operation status (.error error))
               (handler env req input prepared (Scope := Scope)))
             (fun (output, edits) =>
@@ -512,9 +546,9 @@ def commandWithProgressAt (codecs : Contract.Http.Codecs)
   let vary := fun (response : Res) => response.addHeader "vary" "Accept"
   { buffered with
     progressSchema := some progressCodec.schema
-    runWith := fun req run revisions => do
+    runWith := fun req access revisions => do
       unless LeanApi.Http.acceptsSse req do
-        return (← buffered.runWith req run revisions).map vary
+        return (← buffered.runWith req access revisions).map vary
       match inputFromRequest codecs binding operation req with
       | .error response => return .ok (vary response)
       | .ok input =>
@@ -531,7 +565,7 @@ def commandWithProgressAt (codecs : Contract.Http.Codecs)
             | .error error => pure (respond (.error error))
             | .ok prepared =>
               if ← writer.isClosed then pure (Res.empty 409) else
-              match ← run (fun env {Scope} => do
+              match ← access.execute .writes (fun env {Scope} => do
                 let result ← Txn.mapErr (fun error => respond (.error error)) (handler env req input prepared (Scope := Scope))
                 pure (respond (.ok result))) with
               | .error fault => pure (databaseReplyAt binding.format fault)
@@ -539,6 +573,27 @@ def commandWithProgressAt (codecs : Contract.Http.Codecs)
           catch _ => pure (failureReply binding.format codecs
             (.protocol ⟨"infrastructure.unavailable", some 500, ""⟩ : CallError Empty))
           discard <| writer.send (terminal response) }
+
+/-- Trusted lowering of a command whose phases the runtime drives itself: a command with an
+external call (`LeanApi.Native.External`) reads one snapshot, makes the call outside any
+transaction, then commits in one writer transaction. Input decoding and the route are the
+adapter's; `handle` gets the decoded input and the request's SQLite access. `progress` is the
+schema of the frames the command streams (the manifest's `progress`); its replies vary on
+`Accept`, which chooses a stream or one buffered reply. -/
+def stagedCommandAt (codecs : Contract.Http.Codecs) (operation : Operation .command Input Output Error)
+    (progress : Option WireSchema) (handle : Req → Input → SqliteAccess s → IO (Except DbFault Res))
+    (status : Error → Nat) (binding : RouteBinding)
+    (metadata : LeanApi.Publication.PublicMetadata := {}) : Published s :=
+  { publicInfo := ⟨operation.describe, binding.publicHttp, metadata⟩
+    errorStatus := Contract.Http.ErrorStatus.ofOperation operation status
+    effect := .writes
+    route := binding
+    progressSchema := progress
+    runWith := fun req access _ => do
+      match inputFromRequest codecs binding operation req with
+      | .error response =>
+        return .ok (if progress.isSome then response.addHeader "vary" "Accept" else response)
+      | .ok input => handle req input access }
 
 def commandWithProgress (codecs : Contract.Http.Codecs)
     (operation : Operation .command Input Output Error) (Progress : Type) [Wire Progress]
@@ -591,7 +646,9 @@ private def makeRoute (publication : Published s) (run : Req → IO (Except DbFa
 def toRoute (publication : Published s) (dc : DbConns) (fresh : IO Env := Env.fresh)
     (execute : Executor s := DbProg.execWithEnv)
     (revisions : Option LeanApi.Http.RevisionSource := none) : LeanApi.Route :=
-  publication.makeRoute fun req => publication.runWith req (fun program => execute dc fresh program) revisions
+  publication.makeRoute fun req =>
+    publication.runWith req { execute := fun _ program => execute dc fresh program,
+                              read := SqliteAccess.snapshot dc fresh } revisions
 
 def toPostgresRoute (publication : Published s) (pool : LeanDb.Postgres.Pool) (fresh : IO Env)
     (revisions : Option LeanApi.Http.RevisionSource) : Validation LeanApi.Route :=

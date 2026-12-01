@@ -23,6 +23,13 @@ derive_operation seedRun
 
 end GoldenViews
 
+/-- The engine `SimulateKernel` calls (`app%` requires one for every capability an api uses):
+one progress frame, then a deterministic profile. -/
+instance : LeanApi.Native.ExternalImpl GoldenViews.SimEngine where
+  run draft progress := do
+    discard <| progress.emit .compiling
+    return .ok { status := .verified, simulatorSha := "engine", cycles := draft.source.length }
+
 -- `.authenticated`/`.ownerOnly` need an app that authenticates: reported at `app%`.
 /--
 error: "/views/run/:id" is published .ownerOnly by GoldenViews.api, but app% GoldenViews.anonymous has no `authentication :=`, so no caller is ever signed in. Add `authentication := gateway A` (an `ExternalPrincipal` A) or `authentication := P with C`.
@@ -178,10 +185,11 @@ def run : IO Unit := do
     check (early.status == 422 && early.body.contains "tosRequired") "SimulateKernel before the ToS: tosRequired"
     let accepted ← Test.postJson service "/tos" (.mkObj [("version", .str currentTos)]) (signedIn "ben")
     check (accepted.status == 200) s!"AcceptTos as the gateway user: {accepted.status} {accepted.body}"
-    -- The native three-phase external runtime is THE-288; until then the call fails closed.
+    -- Three phases (THE-288): the snapshot reads, the engine outside the writer, the write.
     let simulated ← Test.postJson service "/runs" (.mkObj [("draft", draft)]) (signedIn "ben")
-    check (simulated.status == 500 && errorCode simulated == some "external.unsupported")
-      s!"SimulateKernel reaches the engine and fails closed: {simulated.status} {simulated.body}"
+    check (simulated.status == 200 && simulated.body.contains "\"simulatorSha\":\"engine\"" &&
+      simulated.header? "vary" == some "Accept")
+      s!"SimulateKernel runs the engine and records the run: {simulated.status} {simulated.body}"
     -- The manifest lists the views as GET routes with their query parameters.
     let manifest ← Test.get service "/api/manifest"
     check (manifest.body.contains "\"path\":\"/views/benchmarks\"" && manifest.body.contains "\"queryParams\"")
@@ -203,6 +211,6 @@ def run : IO Unit := do
     check (ahead.status == 503 && errorCode ahead == some "storage.version_ahead" &&
       ahead.header? "retry-after" == some "1") s!"a version-ahead row: {ahead.status} {ahead.headers}"
   IO.FS.removeFile path
-  IO.println "PASS published views over HTTP: query params by name, cursors, 400s, ETag over joins, revalidate, .byKey, owner isolation via the gateway, 401s, 503 storage.version_ahead"
+  IO.println "PASS published views over HTTP: query params by name, cursors, 400s, ETag over joins, revalidate, .byKey, owner isolation via the gateway, 401s, SimulateKernel through its engine, 503 storage.version_ahead"
 
 end PublishViews

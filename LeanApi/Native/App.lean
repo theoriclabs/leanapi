@@ -4,6 +4,7 @@ import LeanApi.Native.Routes
 import LeanApi.Native.Principal
 import LeanApi.Native.AuthDeriving
 import LeanApi.Native.Gateway
+import LeanApi.Native.External
 import LeanDb.Typed.Gate
 import LeanContract.Generate
 
@@ -30,8 +31,14 @@ def main (args : List String) : IO UInt32 := server.main args
 
 `app%` derives the native schema (`native_schema%`, from the domain entities of the api's
 namespace, plus the session table of an app with accounts), the migrations it lists, and one
-constant: `Name : NativeApp …` (accounts) or `Name : PublicApp …` (no accounts). `Name.main`
-runs LeanDB's migration gate and serves the api's routes.
+constant: `Name : NativeApp …` (accounts), `Name : GatewayApp …` (a gateway) or
+`Name : PublicApp …` (no accounts). `Name.main` (`LeanApi.Native.PostgresApp`) runs LeanDB's
+migration gate and serves the api's routes, on SQLite, or on PostgreSQL when
+`LEANAPP_POSTGRES_URL` is set.
+
+An operation that calls `External.run C` (`f.uses`) is served with the `ExternalImpl C` instance
+in scope at `app%` (`LeanApi.Native.External`): `app%` fails to compile when a capability an
+operation uses has none.
 
 The domain entities are those declared in the api's namespace and those nested under them: an
 entity is stored when every name between the api's namespace and the entity is a type. For
@@ -75,6 +82,9 @@ structure NativeApp (s Profile : Type) [IsSchema s] [LeanDb.Model.Entity Profile
   /-- The operations whose flow starts a session (`Auth.startSession`): a browser that calls
   one is signed in by its reply. -/
   authOperations : List Contract.OperationId := []
+  /-- The progress schema of each operation that streams progress (one that calls
+  `External.run`), for the generated client and its manifest. -/
+  progress : List (Contract.OperationId × Ontology.WireSchema) := []
   /-- Declared schema migrations (`migration%`), handed to LeanDB's startup gate. -/
   migrations : List LeanDb.SchemaMigration := []
   /-- Extra GET routes (LeanReact's pages and assets); see `PageRoute`. -/
@@ -87,28 +97,39 @@ def describeAt (binding : RouteBinding) (operation : LeanApi.Core.Operation k Ac
   ({ operation := operation.contract.describe, http := binding.publicHttp, metadata := Published.operationMetadata operation },
     Contract.Http.ErrorStatus.ofOperation operation.contract (fun _ => 422), binding)
 
+/-- The progress schema an operation streams, if it calls `External.run`. -/
+def progressOf (operation : LeanApi.Core.Operation k Actor I O E) :
+    Option (Contract.OperationId × Ontology.WireSchema) :=
+  operation.progressCodec.map fun codec => (operation.contract.identity, codec.schema)
+
 private def contractCodecs : IO Contract.Http.Codecs :=
   match Contract.Http.codecs with
   | .ok codecs => pure codecs
   | .error _ => throw (IO.userError "contract codec assembly failed")
 
 /-- The generated client for the api's routes (templates, GET, plain bodies): each route as a
-`ClientRoute`, with the served manifest embedded verbatim. -/
+`ClientRoute`, with the served manifest embedded verbatim, and the progress codec of each
+command that streams progress (`progress`; `call(…, { onProgress, signal })`). -/
 def emitRouteClient (descriptions : List (LeanApi.Publication.PublicOperation × Contract.Http.ErrorStatus × RouteBinding))
-    (out : System.FilePath) (manifestOverride : Option Lean.Json := none) : IO Unit := do
+    (out : System.FilePath) (manifestOverride : Option Lean.Json := none)
+    (progress : List (Contract.OperationId × Ontology.WireSchema) := []) : IO Unit := do
   let codecs ← contractCodecs
   let routes := descriptions.map fun (operation, _, route) =>
     ({ identity := operation.operation.identity, method := route.methodName, path := route.path,
        params := route.params, queryParams := route.queryParams, body := match route.format with | .plain => "plain" | .envelope => "envelope" } :
       Contract.Generate.ClientRoute)
+  -- The served manifest (`Application.manifestJson`): `http`, then `progress` when streamed.
   let manifest : Lean.Json := .mkObj [("operations", .arr (descriptions.map fun (operation, _, route) =>
-    operation.toJson.setObjVal! "http" route.toJson).toArray)]
+    let json := operation.toJson.setObjVal! "http" route.toJson
+    match progress.lookup operation.operation.identity with
+    | some schema => json.setObjVal! "progress" schema.toJson
+    | none => json).toArray)]
   Contract.Generate.emitClient (descriptions.map (·.1)) codecs (descriptions.map (·.2.1)) out "./runtime"
-    (routes := routes) (manifestOverride := some (manifestOverride.getD manifest))
+    (routes := routes) (manifestOverride := some (manifestOverride.getD manifest)) (progressSchemas := progress)
 
 def NativeApp.emitClient {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
     (app : NativeApp s Profile) (out : System.FilePath) : IO Unit :=
-  emitRouteClient app.descriptions out
+  emitRouteClient app.descriptions out (progress := app.progress)
 
 /-- The request clock: the system clock, or (tests) the seconds in a file. -/
 def clock (path : Option System.FilePath) : IO Env := do
@@ -182,9 +203,9 @@ def withPages (api : List Route) (pages : List PageRoute) : List Route :=
   api ++ pageRoutes
 
 def NativeApp.service {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
-    (app : NativeApp s Profile) (context : Context s Profile) (codecs : Contract.Http.Codecs)
+    (app : NativeApp s Profile) (context : Context s Profile) (dc : DbConns) (codecs : Contract.Http.Codecs)
     (publication : Application s) : Service :=
-  let api := publication.routes context.dc context.fresh executePrepared (app.http context)
+  let api := publication.routes dc context.fresh executePrepared (app.http context)
   routerService (withPages api (app.pages context)) publication.bodyFormat codecs
 
 /-- Open the database and auth context, build the exact publication and run `k` with the
@@ -203,7 +224,7 @@ def NativeApp.withService {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
       let context : Context s Profile := {
         profile := app.profile
         store := app.store
-        dc := dc
+        dc := some dc
         cookies := cookies
         fresh := clock config.clockFile
         dummyHash := dummyHash
@@ -211,7 +232,7 @@ def NativeApp.withService {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
       match app.build context codecs with
       | .error errors =>
         throw (IO.userError s!"app publication assembly failed: {errors.toList.map fun error => (error.code, error.params)}")
-      | .ok application => k context (app.service context codecs application)
+      | .ok application => k context (app.service context dc codecs application)
     finally dc.close
 
 /-- LeanDB's migration gate at startup: a covered schema change is applied (and
@@ -244,19 +265,17 @@ private def postgresGate (s : Type) [IsSchema s] (pool : LeanDb.Postgres.Pool)
   | .ok outcome => if outcome matches .applied .. then IO.println outcome.render
 
 /-- An app executable over schema `s`: `LEANAPP_EMIT_CLIENT` emits the client;
-`migrate --check` / `migrate` run LeanDB's `Gate.command?`; otherwise the startup gate, then
-`serve`. `LEANAPP_*` overrides apply to all of them. -/
+`migrate --check` / `migrate` run LeanDB's `Gate.command?` (or, with a PostgreSQL URL, its
+PostgreSQL gate); otherwise the startup gate, then `serve`, which serves on PostgreSQL when
+`config.postgresUrl` is set. `LEANAPP_*` overrides apply to all of them. -/
 def runApp (s : Type) [IsSchema s] (migrations : List LeanDb.SchemaMigration)
     (emit : System.FilePath → IO Unit) (serve : AppConfig → IO Unit)
-    (args : List String) (config : AppConfig := {}) (supportsPostgres : Bool := false) : IO UInt32 := do
+    (args : List String) (config : AppConfig := {}) : IO UInt32 := do
   if let some path ← IO.getEnv "LEANAPP_EMIT_CLIENT" then
     emit path
     return 0
   let config ← configure config
   if let some url := config.postgresUrl then
-    unless supportsPostgres do
-      IO.eprintln "this app has no PostgreSQL publication"
-      return 2
     match args with
     | [] =>
       serve config
@@ -284,20 +303,6 @@ def runApp (s : Type) [IsSchema s] (migrations : List LeanDb.SchemaMigration)
   serve config
   return 0
 
-/-- The app executable: `migrate --check` / `migrate`, or the startup gate then the server. -/
-def NativeApp.main {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
-    (app : NativeApp s Profile) (args : List String) (config : AppConfig := {}) : IO UInt32 :=
-  runApp s app.migrations app.emitClient
-    (fun config => app.withService config fun _ service => LeanApi.serve service { host := config.host, port := config.port })
-    args config
-
-/-- A `main : IO Unit` (no arguments) still gets the startup gate and exits with the
-gate's code on refusal. The `migrate` commands need `main (args)` with `NativeApp.main`. -/
-def NativeApp.serve {s Profile} [IsSchema s] [LeanDb.Model.Entity Profile]
-    (app : NativeApp s Profile) (config : AppConfig := {}) : IO Unit := do
-  let code ← app.main [] config
-  unless code == 0 do IO.Process.exit code.toUInt8
-
 /-! ## Apps with no accounts
 
 `app% Name where api := api` serves a portable `Api` with no credential and no sessions:
@@ -317,9 +322,11 @@ structure PublicApp (s : Type) [IsSchema s] : Type 1 where
   http : DbConns → HttpOptions := fun _ => {}
   /-- Entity revision names explicitly visible to all clients of this PostgreSQL app. -/
   postgresPublicEntities : List String := []
+  /-- The progress schema of each operation that streams progress. -/
+  progress : List (Contract.OperationId × Ontology.WireSchema) := []
 
 def PublicApp.emitClient {s} [IsSchema s] (app : PublicApp s) (out : System.FilePath) : IO Unit :=
-  emitRouteClient app.descriptions out
+  emitRouteClient app.descriptions out (progress := app.progress)
 
 private def PublicApp.withPostgresService {s} [IsSchema s] (app : PublicApp s)
     (config : AppConfig) (url : String) (codecs : Contract.Http.Codecs) (k : Service → IO A) : IO A :=
@@ -355,16 +362,6 @@ def PublicApp.withService {s} [IsSchema s] (app : PublicApp s) (config : AppConf
       k (routerService (withPages api app.pages) publication.bodyFormat codecs)
   finally dc.close
 
-/-- The executable: `migrate --check` / `migrate`, or the startup gate then the server. -/
-def PublicApp.main {s} [IsSchema s] (app : PublicApp s) (args : List String) (config : AppConfig := {}) : IO UInt32 :=
-  runApp s app.migrations app.emitClient
-    (fun config => app.withService config fun service => LeanApi.serve service { host := config.host, port := config.port })
-    args config (supportsPostgres := true)
-
-def PublicApp.serve {s} [IsSchema s] (app : PublicApp s) (config : AppConfig := {}) : IO Unit := do
-  let code ← app.main [] config
-  unless code == 0 do IO.Process.exit code.toUInt8
-
 /-! ## Apps with a gateway
 
 `app% Name where authentication := gateway Viewer api := api` serves a portable `Api` whose users
@@ -385,15 +382,17 @@ structure GatewayApp (s : Type) [IsSchema s] (Actor : Type) : Type 1 where
   pages : List PageRoute := []
   /-- The host owns any shared listener supplied here. -/
   http : DbConns → HttpOptions := fun _ => {}
+  /-- The progress schema of each operation that streams progress. -/
+  progress : List (Contract.OperationId × Ontology.WireSchema) := []
 
 def GatewayApp.emitClient {s A} [IsSchema s] (app : GatewayApp s A) (out : System.FilePath) : IO Unit :=
-  emitRouteClient app.descriptions out
+  emitRouteClient app.descriptions out (progress := app.progress)
 
-/-- Open the database, build the exact publication for `gateway` and run `k` with the service. -/
+/-- Open the SQLite database, build the exact publication for `gateway` and run `k` with the
+service (`GatewayApp.withPostgres` serves it on PostgreSQL). -/
 def GatewayApp.withService {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig)
     (gateway : GatewayConfig) (k : Service → IO α) : IO α := do
   let codecs ← contractCodecs
-  if config.postgresUrl.isSome then throw (IO.userError "this app has no PostgreSQL publication")
   let dc ← DbConns.open config.database (IsSchema.specs s) 2
   try
     match app.build gateway codecs with
@@ -403,21 +402,6 @@ def GatewayApp.withService {s A} [IsSchema s] (app : GatewayApp s A) (config : A
       let api := publication.routes dc (clock config.clockFile) executePrepared (app.http dc)
       k (routerService (withPages api app.pages) publication.bodyFormat codecs)
   finally dc.close
-
-/-- The executable: `migrate --check` / `migrate`, or the startup gate then the server. The
-gateway configuration's secret may come from `LEANAPP_GATEWAY_SECRET`. -/
-def GatewayApp.main {s A} [IsSchema s] (app : GatewayApp s A) (args : List String)
-    (config : AppConfig := {}) (gateway : GatewayConfig := {}) : IO UInt32 := do
-  let gateway ← gateway.configure
-  runApp s app.migrations app.emitClient
-    (fun config => app.withService config gateway fun service =>
-      LeanApi.serve service { host := config.host, port := config.port })
-    args config
-
-def GatewayApp.serve {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig := {})
-    (gateway : GatewayConfig := {}) : IO Unit := do
-  let code ← app.main [] config gateway
-  unless code == 0 do IO.Process.exit code.toUInt8
 
 /-! ## `app%` -/
 
@@ -611,6 +595,31 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
         throwErrorAt apiRef "\"{template}\" is published {audience.name} by {api}, but app% {appName} has no \
           `authentication :=`, so no caller is ever signed in. Add `authentication := gateway A` \
           (an `ExternalPrincipal` A) or `authentication := P with C`."
+    -- Every capability the operation calls (`f.uses`) runs through its `ExternalImpl`, bound here
+    -- by the capability's identity (`ExternalBinding.of`); a missing implementation is an error.
+    let uses := ((LeanApi.Core.Publish.publishedInfo? (← getEnv) function).map (·.uses)).getD #[]
+    let mut bindingTerms : Array Term := #[]
+    for capability in uses do
+      let implemented ← liftTermElabM do
+        try
+          -- `ExternalImpl C [ExternalCap C]`: the capability's own instance fills the hole.
+          let goal ← mkAppOptM ``LeanApi.Native.ExternalImpl #[some (mkConst capability), none]
+          return (← synthInstance? goal).isSome
+        catch _ => return false
+      unless implemented do
+        throwErrorAt apiRef "app% {appName}: `{function}` calls `External.run {capability}` (uses := [{capability}]), \
+          but no `ExternalImpl {capability}` instance is in scope. The runtime runs external work only through \
+          its implementation: declare `instance : LeanApi.Native.ExternalImpl {capability} where run request progress := …` \
+          (in the implementation, never in the spec) before `app% {appName}`."
+      -- Its progress codec, at the progress type reduced through the instance (`SimStage`, not
+      -- `ExternalCap.Progress SimEngine`, which instance search does not unfold); publication
+      -- checked that it has one.
+      let progressType ← liftTermElabM do
+        LeanApi.Core.Declarations.delabTerm (← whnf (← mkAppOptM ``LeanApi.Core.ExternalCap.Progress
+          #[some (mkConst capability), none]))
+      bindingTerms := bindingTerms.push (← `(LeanApi.Native.ExternalBinding.of $(rootIdent capability)
+        (progress := inferInstanceAs (Ontology.Wire $progressType))))
+    let externals ← `(([$bindingTerms,*] : List LeanApi.Native.ExternalBinding))
     -- A `.public` read is served with the cache policy its entry declared.
     let cache ← if entry.audience == some .public && query then
         some <$> `(({ policy := ($(rootIdent entry.constant)).cache } : LeanApi.Core.QueryCache $opIdent))
@@ -627,7 +636,7 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
     let publish ← match gateway, accounts, actor with
       | some _, _, none =>
         if query then publicQuery ``LeanApi.Native.assemblePublicQueryAt #[codecsIdent]
-        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements)
+        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements $externals)
       | some gatewayType, _, some (optional, actorTerm, shown, actorType) =>
         -- The actor is the gateway's principal (or `Option` of it), built from verified claims.
         let isGatewayActor ← liftTermElabM do
@@ -642,10 +651,10 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
         if query then
           `(LeanApi.Native.gatewayQueryAt (Actor := fun _ => $actorTerm) $resolve $codecsIdent $binding $opIdent $requirements)
         else
-          `(LeanApi.Native.gatewayCommandAt (Actor := fun _ => $actorTerm) $resolve $codecsIdent $binding $opIdent $requirements)
+          `(LeanApi.Native.gatewayCommandAt (Actor := fun _ => $actorTerm) $resolve $codecsIdent $binding $opIdent $requirements $externals)
       | none, none, none =>
         if query then publicQuery ``LeanApi.Native.assemblePublicQueryAt #[codecsIdent]
-        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements)
+        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements $externals)
       | none, none, some (_, _, shown, _) =>
         -- No accounts, no actor: an operation that needs a signed-in user cannot be served.
         throwErrorAt apiRef "{function} takes an actor ({shown}), but app% {appName} has no accounts, \
@@ -660,7 +669,7 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
           if query then
             publicQuery ``LeanApi.Native.assembleAnonymousQueryAt #[contextIdent, codecsIdent]
           else
-            `($fn (Actor := fun _ => Unit) context codecs $binding $opIdent $requirements)
+            `($fn (Actor := fun _ => Unit) context codecs $binding $opIdent $requirements $externals)
         | some (optional, actorTerm, shown, actorType) =>
           -- Sessions build `Principal` actors; a gateway principal needs `authentication := gateway`.
           let isSessionActor ← liftTermElabM do
@@ -672,7 +681,10 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
               `authentication := gateway A`"
           let helper := rootIdent (if optional then ``LeanApi.Native.optionalPrincipalActor else ``LeanApi.Native.principalActor)
           let profileId := rootIdent accounts.profile
-          `($fn (Actor := fun _ => $actorTerm) (actorContext := $helper (P := $profileId) inferInstance rfl) context codecs $binding $opIdent $requirements)
+          if query then
+            `($fn (Actor := fun _ => $actorTerm) (actorContext := $helper (P := $profileId) inferInstance rfl) context codecs $binding $opIdent $requirements)
+          else
+            `($fn (Actor := fun _ => $actorTerm) (actorContext := $helper (P := $profileId) inferInstance rfl) context codecs $binding $opIdent $requirements $externals)
     let publish ← `(LeanApi.Native.Published.withOperationMetadata $opIdent $publish)
     entries := entries.push (operation, binding, publish)
   let descTerms : Array Term ← entries.mapM fun (operation, binding, _) => do
@@ -681,6 +693,9 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
   let pubTerms : Array Term := entries.map (·.2.2)
   let publications ← `([$pubTerms,*])
   let descriptions ← `([$descTerms,*])
+  let progressTerms : Array Term ← entries.mapM fun (operation, _, _) => do
+    `(LeanApi.Native.progressOf $(rootIdent operation))
+  let progress ← `(([$progressTerms,*]).filterMap id)
   let migrationList ← `([$migrations,*])
   let noAccounts : CommandElabM Term := do
     let terms : Array Term ← entries.mapM fun (operation, _, _) => do
@@ -693,6 +708,7 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
       build := fun gateway codecs => ($(← noAccounts)).forM id |>.bind fun _ =>
         LeanApi.Native.Application.create $publications
       descriptions := $descriptions
+      progress := $progress
       migrations := $migrationList }))
     return
   match accounts with
@@ -708,12 +724,14 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
       build := fun context codecs => LeanApi.Native.Application.create $publications
       descriptions := $descriptions
       authOperations := $authOperations
+      progress := $progress
       migrations := $migrationList }))
   | none =>
     elabCommand (← `(def $base : LeanApi.Native.PublicApp $schema := {
       build := fun codecs => ($(← noAccounts)).forM id |>.bind fun _ =>
         LeanApi.Native.Application.create $publications
       descriptions := $descriptions
+      progress := $progress
       migrations := $migrationList }))
 
 /-- `app% Name where api := api`: serve a portable `Api` with no accounts. The schema is the

@@ -288,7 +288,8 @@ def run : IO UInt32 := do
     -- 401 for a presented invalid one.
     let optional := fun (headers : List (String × String)) => do
       let req : LeanApi.Req := { headers := headers.map fun (k, v) => (k.toLower, v) }
-      match ← context.dc.read (LeanDb.Read.runPrepared (do context.fresh) (fun env => optionalActor context env req)) with
+      let some dc := context.dc | throw (IO.userError "optional actor fixture: no SQLite connections")
+      match ← dc.read (LeanDb.Read.runPrepared (do context.fresh) (fun env => optionalActor context env req)) with
       | .ok (.ok (.ok (.ok actor))) => pure (some (actor.map (·.id.key)))
       | .ok (.ok (.ok (.error .unauthenticated))) => pure none
       | _ => throw (IO.userError "optional actor fixture")

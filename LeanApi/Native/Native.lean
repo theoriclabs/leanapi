@@ -9,7 +9,9 @@ How an operation's requests run on SQLite, at the native family `resources s`: t
 storage requests go to LeanDB's own interpreter (`LeanDb.Native.queryRequest` /
 `commandRequest`); the clock reads the request's sampled time; the KDF requests are answered
 from the preparation made before writer admission (design D); `startSession` inserts the
-prepared session row in the operation's own transaction. -/
+prepared session row in the operation's own transaction. An external call never runs inside a
+transaction: a command with one runs in three phases (`LeanApi.Native.External`), and a flow that
+reaches its call inside the writer (after a write) is refused, `op.write_before_external`. -/
 namespace LeanApi.Native
 open LeanApi LeanDb LeanDb.Model LeanApi.Core
 
@@ -64,8 +66,9 @@ def commandRequest {s Scope E A} [IsSchema s] (env : Env) (ttl : Nat)
     | some prepared => do
       store.startSession env prepared.session subject ttl
       pure (Ontology.Trusted.session subject)
-  -- TODO(THE-288): the three-phase external runtime (`ExternalImpl`); fail closed until then.
-  | @RequestF.external _ _ _ _ _ => Txn.throw (fault "external.unsupported")
+  -- The call runs between the snapshot and the writer (`LeanApi.Native.External`); reaching it
+  -- inside the writer means a write came first.
+  | @RequestF.external _ _ _ _ _ => Txn.throw (fault "op.write_before_external")
 
 def queryAlgebra {s Scope E} [IsSchema s] (env : Env) :
     Algebra (ExceptT (Contract.CallError E) (Read s)) .query Scope (resources s) :=

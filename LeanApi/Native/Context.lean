@@ -5,8 +5,9 @@ import LeanApi.Native.Native
 What every backend's authenticated routes share: the session storage, the cookie
 configuration, the session lifetime, the dummy hash that keeps an unknown account's sign-in as
 expensive as a wrong password (decision 2), and the KDF admission gate. The SQLite runtime
-(`LeanApi.Native.Runtime`) and the PostgreSQL runtime (`LeanApi.Native.Postgres`) both read it;
-`dc` is the SQLite connection set, which a PostgreSQL app never routes to. -/
+(`LeanApi.Native.Runtime`) and the PostgreSQL runtime (`LeanApi.Native.Postgres`) both read it.
+`dc` is the SQLite connection set of an app served on SQLite (`NativeApp.withService`) and
+`none` for one served on PostgreSQL (`NativeApp.withPostgres`), which opens no SQLite handle. -/
 namespace LeanApi.Native
 open LeanApi LeanDb LeanDb.Model LeanApi.Core
 
@@ -34,7 +35,8 @@ def KDFGate.run (gate : KDFGate) (work : IO A) : IO (Contract.CallResult A E) :=
 structure Context (s Profile : Type) [IsSchema s] [LeanDb.Model.Entity Profile] : Type 1 where
   profile : LeanDb.Native.EntityStorage s Profile
   store : Auth.Storage s Profile profile
-  dc : DbConns
+  /-- The SQLite connections, when the app is served on SQLite. -/
+  dc : Option DbConns := none
   cookies : Auth.CookieConfig
   fresh : IO Env := Env.fresh
   ttl : Nat := 86400

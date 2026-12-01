@@ -1,4 +1,4 @@
-import LeanApi.Native.Native
+import LeanApi.Native.External
 import LeanApi.Core.Principal
 import LeanApi.Auth.Basic
 import LeanApi.Auth.Tokens
@@ -21,7 +21,12 @@ body, path or query string can name an actor.
   An empty secret verifies nothing, so every signed-in route answers `401`: fail closed.
 
 The gateway is responsible for its own sign-in and for refusing cross-site requests that carry
-its cookie; the app sees only what the gateway asserted. -/
+its cookie; the app sees only what the gateway asserted.
+
+Every gateway route carries its SQLite program and its PostgreSQL endpoint, and a command that
+calls `External.run` runs in three phases on both (`LeanApi.Native.External`): the gateway's
+identity is a function of the request, so it is resolved in the snapshot, and again in the
+commit, with the same result. -/
 namespace LeanApi.Native
 open LeanApi LeanDb LeanApi.Core
 
@@ -90,25 +95,42 @@ def gatewayOptionalActor (A : Type) [ExternalPrincipal A] (config : GatewayConfi
     | none => .error .unauthenticated
   | .error _ => .error .unauthenticated
 
+/-- The gateway's actor on PostgreSQL: a function of the request, in any snapshot or transaction. -/
+def PostgresActor.gateway {s Actor E} [IsSchema s]
+    (resolve : {Scope : Type} → Req → Contract.CallResult (Actor Scope) E) : PostgresActor s Actor E :=
+  fun _ req _ => pure (resolve req)
+
 /-- Publish a query whose actor the gateway supplies (`resolve`: `gatewayActor` or
-`gatewayOptionalActor`) at an explicit route. Its response is private. -/
-def gatewayQueryAt {s Actor I O E} [IsSchema s] (resolve : Req → Contract.CallResult (Actor Unit) E)
+`gatewayOptionalActor`) at an explicit route, on SQLite and PostgreSQL. Its response is private. -/
+def gatewayQueryAt {s Actor I O E} [IsSchema s]
+    (resolve : {Scope : Type} → Req → Contract.CallResult (Actor Scope) E)
     (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : LeanApi.Core.Operation .query Actor I O E)
     (requirements : operation.Requirements (Native.resources s)) : Published s :=
-  publishQueryCheckedWithResourcesAt codecs operation requirements (fun _ req => Read.pure (resolve req))
-    Native.queryAlgebra (fun _ => 422) binding
+  (publishQueryCheckedWithResourcesAt codecs operation requirements (fun _ req => Read.pure (resolve req))
+    Native.queryAlgebra (fun _ => 422) binding).withPostgres
+      (queryPostgresAt codecs binding operation requirements (PostgresActor.gateway resolve))
 
-/-- Publish a command whose actor the gateway supplies, resolved inside its transaction. -/
+/-- Publish a command whose actor the gateway supplies, resolved inside its transaction, on
+SQLite and PostgreSQL. A command that calls `External.run` runs in three phases with the
+implementations in `externals`. -/
 def gatewayCommandAt {s Actor I O E} [IsSchema s]
     (resolve : {Scope : Type} → Req → Contract.CallResult (Actor Scope) E)
     (codecs : Contract.Http.Codecs) (binding : RouteBinding)
     (operation : LeanApi.Core.Operation .command Actor I O E)
-    (requirements : operation.Requirements (Native.resources s)) : Published s :=
-  publishCommandWithResourcesAt codecs operation requirements
-    (fun _ req => match resolve req with
+    (requirements : operation.Requirements (Native.resources s))
+    (externals : List ExternalBinding := []) : Published s :=
+  let inTransaction : {Scope : Type} → Env → Req → Txn Scope s (Contract.CallError E) (Actor Scope) :=
+    fun _ req => match resolve req with
       | .ok actor => pure actor
-      | .error error => Txn.throw error)
-    (fun env => Native.commandAlgebra env) (fun _ => 422) binding
+      | .error error => Txn.throw error
+  if !operation.metadata.uses.isEmpty then
+    (stagedCommandAt codecs binding operation requirements (fun _ req => Read.pure (resolve req))
+      inTransaction externals).withPostgres
+        (stagedCommandPostgresAt codecs binding operation requirements (PostgresActor.gateway resolve) externals)
+  else
+    (publishCommandWithResourcesAt codecs operation requirements inTransaction
+      (fun env => Native.commandAlgebra env) (fun _ => 422) binding).withPostgres
+        (commandPostgresAt codecs binding operation requirements (PostgresActor.gateway resolve))
 
 end LeanApi.Native
