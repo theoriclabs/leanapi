@@ -132,3 +132,33 @@ error: VerifiedBenchmarks is already published (`VerifiedBenchmarks.published`);
 def again : Api := [publish .public "/again" VerifiedBenchmarks]
 
 end GoldenViews
+
+namespace PrincipalOwnerViewCheck
+open LeanDb.Model LeanApi.Core
+
+structure Member where
+  email : String
+  deriving Entity
+
+structure SignedIn where
+  private mk ::
+  id : Ref Member
+  deriving Principal
+
+structure MemberNote where
+  owner : Ref Member
+  body : String
+  deriving Entity
+
+view% OwnedMemberNote from MemberNote where
+  fields := [id, body]
+  principal := owner
+  page := .byId
+
+def memberApi : Api := [
+  publish .ownerOnly "/member/note/:id" OwnedMemberNote (actor := SignedIn)]
+
+example : OwnedMemberNote.published.Actor Unit = SignedIn := rfl
+#guard OwnedMemberNote.published.operation.metadata.actor == "SignedIn"
+
+end PrincipalOwnerViewCheck

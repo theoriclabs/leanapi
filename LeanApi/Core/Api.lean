@@ -520,7 +520,7 @@ def ownerProjection? (actor owner : Expr) : MetaM (Option Lean.Name) := do
     if ← isDefEq owner (mkConst ``Subject) then return some ``ExternalPrincipal.subject
   if let some inst ← synthInstance? (mkApp (mkConst ``Principal) actor) then
     let profile ← whnf (mkApp2 (mkConst ``Principal.Profile) actor inst)
-    if ← isDefEq owner (mkApp (mkConst ``Ontology.EntityId) profile) then return some ``Principal.id
+    if ← isDefEq owner (← mkAppM ``Ontology.EntityId #[profile]) then return some ``Principal.id
   return none
 
 /-- Every closed actor type of the environment: the types with a `Principal` or

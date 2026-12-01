@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2 - 2026-12-01
+
+- Fix `publish .ownerOnly` for `Principal`-owned (`Ref Profile`) views: `ownerProjection?` in `LeanApi/Core/Api.lean` now instantiates `Ontology.EntityId`'s universe parameter (`mkAppM`), matching `Ref Profile` instead of failing with a universe-less constant.
+
 ## 0.8.1 - 2026-12-01
 
 - Pin `LeanDB v0.11.1` (eliminating the transitive local `path` manifest entry for `leandb_pg_tls` so multi-hop downstream consumers such as `lean-react` resolve `leanapi` cleanly via `lake update`).
