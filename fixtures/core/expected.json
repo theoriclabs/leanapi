@@ -27,5 +27,11 @@
   "WriteBeforeExternalMatch": "op.write_before_external",
   "DoubleExternal": "an operation makes at most one external call",
   "ExternalPrincipalPublicMk": "deriving ExternalPrincipal requires `private mk ::`",
-  "ProgressNoWire": "the progress type Subject of `External.run Whisper` has no wire codec"
+  "ProgressNoWire": "the progress type Subject of `External.run Whisper` has no wire codec",
+  "PublicPrincipalView": "SavedUserRun is principal-scoped (principal := owner); publish it .ownerOnly",
+  "OwnerOnlyNoPrincipal": "PlaygroundSeed has no owner column; use .public or .authenticated",
+  "PrivateCached": "private responses are never cached",
+  "WriteEvidence": "RetractEvidence writes Benchmarks.KernelRun; partition Benchmarks is read-only for published operations",
+  "UndeclaredUses": "does not declare (uses := [SimEngine])",
+  "AudienceActorMismatch": "audience mismatch: `.public` serves anyone, but `AcceptTos` takes the actor `viewer : Viewer`"
 }
