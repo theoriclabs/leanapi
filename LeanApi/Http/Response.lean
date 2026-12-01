@@ -206,20 +206,40 @@ end Problem
 def statusOf (n : Nat) : Status :=
   (Status.ofCode none n.toUInt16).getD .internalServerError
 
-/-- Convert to the transport's response. Invalid header names or values are
-    dropped rather than sent (the transport would reject them anyway). -/
-def Res.toStd (r : Res) (context : Option Std.CancellationContext := none)
-    (heartbeatMs : Nat := 15000) : Std.Async.Async (Response Body.Any) := do
-  let headers := r.headers.foldl (init := Headers.empty) fun acc (k, v) =>
+/-- The answer to a stream the SSE pool refused (RS-7): `503` with `Retry-After`, sent
+before any stream byte, so the client retries instead of waiting on heartbeats from a
+producer that never runs. -/
+def sseRefused (refusal : SubmitError) : Res :=
+  let detail := match refusal with
+    | .busy => "too many open event streams; retry shortly"
+    | .stopped => "server is shutting down"
+  (((Problem.make 503 (some detail)).withHeader "retry-after" "1").toRes).setHeader
+    "cache-control" "no-store"
+
+private def headersOf (r : Res) : Headers :=
+  r.headers.foldl (init := Headers.empty) fun acc (k, v) =>
     match Header.Name.ofString? k, Header.Value.ofString? v with
     | some n, some val => acc.insert n val
     | _, _ => acc
-  let response := Response.new.status (statusOf r.status) |>.headers headers
+
+private def bytesToStd (r : Res) (bytes : ByteArray) : Std.Async.Async (Response Body.Any) := do
+  let resp ← (Response.new.status (statusOf r.status) |>.headers (headersOf r)).fromBytes bytes
+  return { line := resp.line, body := Body.Any.ofBody resp.body, extensions := resp.extensions }
+
+/-- Convert to the transport's response. Invalid header names or values are
+    dropped rather than sent (the transport would reject them anyway). A stream starts on the
+    SSE pool (`sse`, default `Http.sseStreams`); when the pool refuses it the response is
+    `sseRefused` (503) instead. -/
+def Res.toStd (r : Res) (context : Option Std.CancellationContext := none)
+    (heartbeatMs : Nat := 15000) (sse : Http.SsePool := Http.sseStreams) :
+    Std.Async.Async (Response Body.Any) := do
   match r.responseBody with
-  | .bytes bytes =>
-    let resp ← response.fromBytes bytes
-    return { line := resp.line, body := Body.Any.ofBody resp.body, extensions := resp.extensions }
+  | .bytes bytes => bytesToStd r bytes
   | .sse produce =>
-    return response.body (← produce.toStd context heartbeatMs)
+    match ← produce.start context heartbeatMs sse with
+    | .ok body => return (Response.new.status (statusOf r.status) |>.headers (headersOf r)).body body
+    | .error refusal =>
+      let refused := sseRefused refusal
+      bytesToStd refused refused.body
 
 end LeanApi
