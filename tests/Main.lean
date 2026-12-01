@@ -18,6 +18,7 @@ import LeanApiTests.Billing
 import LeanApiTests.Scheduling
 import LeanApiTests.BlockingPool
 import LeanApiTests.JwtSecurity
+import LeanApiTests.SseStream
 
 open LeanApi.Test
 
@@ -40,6 +41,7 @@ def main : IO UInt32 := do
     Tests.Schedule.run
     Tests.BlockingPool.run
     Tests.JwtSecurity.run
+    Tests.SseStream.run
     : TestM Unit).run {}
   IO.println s!"\n{r.passed} passed, {r.failed.length} failed"
   (← IO.getStdout).flush

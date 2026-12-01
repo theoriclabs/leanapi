@@ -6,12 +6,16 @@ import TestsNative.RouteChecks
 import TestsNative.PostApp
 import TestsNative.Wave3Views
 import TestsNative.PublishViews
+import TestsNative.AuthStorageChecks
+import TestsNative.PostgresParity
 import LeanApiTests.TransactionClock
 import LeanApi.Native
 
 /-! `leanapi_native_checks`: the native layer's in-process checks, one subcommand per gate:
 `views`, `contract`, `prepared`, `kdf`, `read`, `command`, `routes` (`routes --serve` serves the app),
-`post` (`post serve` serves the post's app). No argument runs them all. -/
+`post` (`post serve` serves the post's app), `auth-storage` (AU-4) and `postgres` (PostgreSQL
+runtime parity: offline checks always, live ones when `LEANDB_PG_URL` is set). No argument
+runs them all. -/
 
 namespace KdfGateChecks
 open LeanApi.Native
@@ -65,6 +69,9 @@ def main (args : List String) : IO UInt32 := do
   | ["command"] => NativeChecks.command; pure 0
   | "routes" :: rest => RouteChecks.main rest
   | "post" :: rest => PostAppChecks.main rest
+  | ["auth-storage"] => AuthStorageChecks.run; pure 0
+  | ["postgres"] => PgParityChecks.run
+  | ["postgres", "serve"] => PgParityChecks.serve
   | [] =>
     HttpChecks.run
     Wave3Views.run
@@ -76,7 +83,9 @@ def main (args : List String) : IO UInt32 := do
     NativeChecks.command
     let routes ← RouteChecks.main []
     let post ← PostAppChecks.main []
-    pure (if preparedCode == 0 && routes == 0 && post == 0 then 0 else 1)
+    AuthStorageChecks.run
+    let postgres ← PgParityChecks.run
+    pure (if preparedCode == 0 && routes == 0 && post == 0 && postgres == 0 then 0 else 1)
   | _ => do
-    IO.eprintln "usage: leanapi_native_checks [http | views | contract | prepared | kdf | read | command | routes [--serve] | post [serve]]"
+    IO.eprintln "usage: leanapi_native_checks [http | views | contract | prepared | kdf | read | command | routes [--serve] | post [serve] | auth-storage | postgres [serve]]"
     pure 2

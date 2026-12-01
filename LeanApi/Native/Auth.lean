@@ -123,7 +123,7 @@ def anonymousGuard (config : CookieConfig) (req : Req) (tokenReply : Bool := fal
 def csrfGuard (expectedDigest : String) (req : Req) : Except (CallError Empty) Unit :=
   match req.headerAll "x-csrf-token" with
   | [token] =>
-    if tokenShape token && LeanCrypto.constantTimeEq (Tokens.digest token).toUTF8 expectedDigest.toUTF8
+    if tokenShape token && LeanApi.secureEq (Tokens.digest token) expectedDigest
     then .ok () else .error .forbidden
   | _ => .error .forbidden
 
@@ -136,12 +136,13 @@ structure LiveSession (Scope Profile : Type) where
   revoked : Bool
   csrfDigest : String
 
-/-- No authority cache: invoke `lookup` in the same Read/Txn as the flow. Cookie and
-bearer sessions share one table, digest, expiry, revocation and version check. Only the
-cookie, an ambient credential, needs the Origin and CSRF checks on a mutation. -/
-def resolve {s : Type} [IsSchema s] (config : CookieConfig) (env : Env) (req : Req)
-    (lookup : String → Read s (Option (LiveSession Scope Profile)))
-    (mutation : Bool := false) : Read s (Except (CallError Empty) (Option (Row Scope Profile))) := do
+/-- No authority cache: invoke `lookup` in the same snapshot or transaction as the flow, in
+any storage monad (`Read s` on SQLite, a portable `Program` on PostgreSQL). Cookie and bearer
+sessions share one table, digest, expiry, revocation and version check. Only the cookie, an
+ambient credential, needs the Origin and CSRF checks on a mutation. -/
+def resolveIn {m : Type → Type u} [Monad m] (config : CookieConfig) (env : Env) (req : Req)
+    (lookup : String → m (Option (LiveSession Scope Profile)))
+    (mutation : Bool := false) : m (Except (CallError Empty) (Option (Row Scope Profile))) := do
   let credential ← match presented config req with
     | .error e => return .error e
     | .ok credential => pure credential
@@ -155,6 +156,12 @@ def resolve {s : Type} [IsSchema s] (config : CookieConfig) (env : Env) (req : R
     | .error e, _ | _, .error e => return .error e
     | .ok _, .ok _ => pure ()
   return .ok (some profile)
+
+/-- `resolveIn` in the SQLite snapshot (`Read s`). -/
+def resolve {s : Type} [IsSchema s] (config : CookieConfig) (env : Env) (req : Req)
+    (lookup : String → Read s (Option (LiveSession Scope Profile)))
+    (mutation : Bool := false) : Read s (Except (CallError Empty) (Option (Row Scope Profile))) :=
+  resolveIn config env req lookup mutation
 
 /-- Native result only. No Repr/ToJson/Wire: a raw session token is delivered through
 `Set-Cookie`, or in the one response body of an explicit token request (`tokenEdits`).

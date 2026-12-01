@@ -76,11 +76,19 @@ def commandAlgebra {s Scope E} [IsSchema s] (env : Env) (ttl : Nat := 86400)
     Algebra (CommandM Scope s E) .command Scope (resources s) :=
   ⟨commandRequest env ttl preparation⟩
 
-/-- Actor dictionaries are native assembly capabilities, not a second auth IR. -/
+/-- Actor dictionaries are native assembly capabilities, not a second auth IR. `resolve` runs
+in the SQLite snapshot; `resolveProgram` is the same resolution as a portable storage program,
+run by the PostgreSQL runtime in the operation's own snapshot or transaction. A dictionary
+without `resolveProgram` fails closed on PostgreSQL (`auth.actor_unsupported`). -/
 class ActorContext (Actor : Type → Type) (Profile : Type) [LeanDb.Model.Entity Profile] : Type 1 where
   resolve : {s Scope E : Type} → [IsSchema s] →
     {profile : LeanDb.Native.EntityStorage s Profile} → Auth.Storage s Profile profile →
     Auth.CookieConfig → Env → Req → Bool → Read s (Contract.CallResult (Actor Scope) E)
+  resolveProgram : {s Scope E : Type} → [IsSchema s] → {access : LeanDb.Model.Access} →
+    {profile : LeanDb.Native.EntityStorage s Profile} → Auth.Storage s Profile profile →
+    Auth.CookieConfig → Env → Req → Bool →
+    LeanDb.Model.Program (LeanDb.Native.storageResources s) access Scope (Contract.CallResult (Actor Scope) E) :=
+    fun _ _ _ _ _ => pure (.error (fault "auth.actor_unsupported" 501))
 
 /-- Anonymous commands of an app with accounts keep the exact browser Origin check unless they
 present a bearer token, or carry no session cookie and ask for token mode (decision 9: no
@@ -89,6 +97,13 @@ validated. Anonymous reads need no Origin. -/
 instance [LeanDb.Model.Entity Profile] : ActorContext (fun _ => Unit) Profile where
   resolve := fun store config env req mutation => do
     match ← Auth.resolve (Scope := Unit) config env req store.live mutation with
+    | .error error => return .error (error.mapDomain Empty.elim)
+    | .ok _ =>
+      if !mutation then return .ok ()
+      return (Auth.anonymousGuard config req (Auth.tokenRequested req)).mapError
+        (Contract.CallError.mapDomain Empty.elim)
+  resolveProgram := fun store config env req mutation => do
+    match ← Auth.resolveIn config env req store.liveProgram mutation with
     | .error error => return .error (error.mapDomain Empty.elim)
     | .ok _ =>
       if !mutation then return .ok ()

@@ -1,39 +1,15 @@
 import LeanApi.Native.Postgres
 import LeanApi.Native.Native
 
+/-! # Native assembly: one publication, two backends
+
+Each published operation carries its SQLite program (`Published.runWith`) and its PostgreSQL
+endpoint (`Published.postgres`, `LeanApi.Native.Postgres`), built from the same operation,
+requirements, route binding and actor dictionary. `Application.routes` serves the former,
+`Application.routesPostgres` the latter (`LeanApi.Native.PostgresApp`). -/
+
 namespace LeanApi.Native
 open LeanApi LeanDb LeanDb.Model LeanApi.Core
-
-/-- Bounded KDF admission is independent of the database writer. -/
-structure KDFGate where
-  active : Std.Mutex Nat
-  limit : Nat := 2
-  /-- Completed KDF runs, when observed (tests compare the work of two requests). -/
-  runs : Option (Std.Mutex Nat) := none
-
-def KDFGate.run (gate : KDFGate) (work : IO A) : IO (Contract.CallResult A E) := do
-  let admitted ← gate.active.atomically do
-    let count ← get
-    if count < gate.limit then
-      set (count + 1)
-      pure true
-    else pure false
-  if !admitted then return .error (Native.fault "auth.busy" 503)
-  try
-    let result ← work
-    if let some runs := gate.runs then runs.atomically (modify (· + 1))
-    return .ok result
-  finally gate.active.atomically (modify (· - 1))
-
-structure Context (s Profile : Type) [IsSchema s] [LeanDb.Model.Entity Profile] : Type 1 where
-  profile : LeanDb.Native.EntityStorage s Profile
-  store : Auth.Storage s Profile profile
-  dc : DbConns
-  cookies : Auth.CookieConfig
-  fresh : IO Env := Env.fresh
-  ttl : Nat := 86400
-  dummyHash : String
-  kdf : KDFGate
 
 private def resolveRead {s Profile Actor Scope E} [IsSchema s] [LeanDb.Model.Entity Profile]
     [Native.ActorContext Actor Profile] (context : Context s Profile) (env : Env) (req : Req)
@@ -45,20 +21,7 @@ private def resolveCommand {s Profile Actor Scope E} [IsSchema s] [LeanDb.Model.
     Native.CommandM Scope s E (Actor Scope) :=
   (Txn.ofRead (resolveRead context env req true)).orAbort id
 
-/-! ## Authored authentication: KDF hoisting (design D)
-
-An operation whose metadata lists KDF steps (`FlowMetadata.kdf`) or starts a session is
-prepared before writer admission. `.hash f` scrypts input field `f`; `.verify f` runs the
-flow's read prefix in a snapshot up to its `verifyCredential` (the probe) to learn the profile
-and the stored hash, then verifies there, the dummy hash standing in for a missing profile
-(decision 2). All KDF work runs under `KDFGate`, never inside the writer. The admitted flow's
-requests are answered from the preparation and rechecked against the live credential. -/
-
-/-- Where the read prefix stopped: at a `verifyCredential` (profile key and stored hash), or
-before reaching one. -/
-inductive Probe where
-  | stop
-  | verify (profile : Option String) (stored : Option String)
+/-! ## Authored authentication on SQLite: the probe (see `LeanApi.Native.Context`) -/
 
 /-- A read step of the prefix, in the snapshot; a write stops the probe. -/
 private def probeStorage {s A} [IsSchema s] :
@@ -104,11 +67,6 @@ private def probeAlgebra {s} [IsSchema s] (env : Env) :
     Algebra (ExceptT Probe (Read s)) .command Unit (Native.resources s) :=
   ⟨probeRequest env⟩
 
-private def passwordField (fields : Lean.Json) (field : String) : Option Password :=
-  match fields.getObjVal? field with
-  | .ok (.str raw) => (Ontology.Password.parse raw).toOption
-  | _ => none
-
 /-- Preparation before writer admission. Refused requests (Origin, credentials) do no KDF. -/
 def prepareAuthored {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity Profile]
     [actorContext : Native.ActorContext Actor Profile] (context : Context s Profile)
@@ -123,12 +81,12 @@ def prepareAuthored {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity Pr
   for step in operation.metadata.kdf do
     match step with
     | .hash field =>
-      let some password := passwordField fields field | return .error (Native.fault "auth.kdf_input_missing")
+      let some password := kdfPassword fields field | return .error (Native.fault "auth.kdf_input_missing")
       match ← context.kdf.run (E := E) (hashPassword password.value) with
       | .error error => return .error error
       | .ok hash => hashes := hashes ++ [(password, hash)]
     | .verify field =>
-      let some password := passwordField fields field | return .error (Native.fault "auth.kdf_input_missing")
+      let some password := kdfPassword fields field | return .error (Native.fault "auth.kdf_input_missing")
       let probe : Env → Read s (Contract.CallResult Probe E) := fun env => do
         match ← Native.ActorContext.resolve (Actor := Actor) (Scope := Unit) context.store context.cookies env req false with
         | .error error => return .error error
@@ -175,7 +133,8 @@ def assembleAuthoredAt {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity
           else if Auth.tokenRequested req then preparation.session.tokenEdits
           else preparation.session.replyEdits context.cookies context.ttl
         return (output, edits))
-    (fun _ => 422) binding
+    (fun _ => 422) binding |>.withPostgres
+      (authoredCommandPostgresAt context codecs binding operation requirements)
 
 /-- Publish a generated command at an explicit route (see `route_binding%`). Operations that
 reach KDF steps or start a session take the prepared path. -/
@@ -184,8 +143,9 @@ def assembleCommandAt {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity 
     (binding : RouteBinding) (operation : LeanApi.Core.Operation .command Actor I O E)
     (requirements : operation.Requirements (Native.resources s)) : Published s :=
   if operation.metadata.kdf.isEmpty && !operation.metadata.establishesSession then
-    publishCommandWithResourcesAt codecs operation requirements (resolveCommand (Actor := Actor) context)
-      (fun env => Native.commandAlgebra env) (fun _ => 422) binding
+    (publishCommandWithResourcesAt codecs operation requirements (resolveCommand (Actor := Actor) context)
+      (fun env => Native.commandAlgebra env) (fun _ => 422) binding).withPostgres
+        (commandPostgresAt codecs binding operation requirements (PostgresActor.ofContext context))
   else assembleAuthoredAt context codecs binding operation requirements
 
 /-- Publish a generated query at an explicit route; GET is allowed only here. -/
@@ -193,9 +153,10 @@ def assembleQueryAt {s Profile Actor I O E} [IsSchema s] [LeanDb.Model.Entity Pr
     [actorContext : Native.ActorContext Actor Profile] (context : Context s Profile) (codecs : Contract.Http.Codecs)
     (binding : RouteBinding) (operation : LeanApi.Core.Operation .query Actor I O E)
     (requirements : operation.Requirements (Native.resources s)) : Published s :=
-  publishQueryCheckedWithResourcesAt codecs operation requirements
+  (publishQueryCheckedWithResourcesAt codecs operation requirements
     (fun env req => resolveRead (Actor := Actor) context env req false) Native.queryAlgebra
-    (fun _ => 422) binding
+    (fun _ => 422) binding).withPostgres
+      (queryPostgresAt codecs binding operation requirements (PostgresActor.ofContext context))
 
 /-! ## Apps with no accounts
 
