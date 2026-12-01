@@ -45,11 +45,11 @@ def main (args : List String) : IO UInt32 := server.main args
 | Operations | `Op ε α`, `ReadOp ε α` (`Core/Op`), storage through LeanDB's `DB`/`Query` |
 | Rules | `Rule ε p`, `Rule.check`, `validate` (`Core/Rule`); `require` is deprecated |
 | Actors | `Principal` (`deriving Principal`, sessions) and `ExternalPrincipal` (`deriving ExternalPrincipal`, gateway) |
-| External work | `ExternalCap`, `External.run`; the runtime supplies `ExternalImpl` |
+| External work | `ExternalCap`, `External.run` (`Core/Capability`); the app supplies `ExternalImpl C` (`Native/External`, never in the spec), bound by `app%`, which fails to compile without one; three phases on SQLite and PostgreSQL |
 | Publishing | `def api : Api := [...]` (`Core/Api`): `publish <audience> "/p" View`, `post <audience> "/p" op`, `get <audience> "/p" readOp` |
 | Views | `view%` (LeanDB v0.11) published 1-to-1 with `publish`; `getQuery` stays for reads that are not views |
 | URL codecs | `PathParam`, `QueryParam` (`Core/UrlParam`): closed enums by name, `PageCursor` as `v2.` tokens (`v1.` still decode), defaulted fields optional |
-| Serving | `app%` (`Native/App`): SQLite schema and migration gate, routes, sessions or gateway identity |
+| Serving | `app%` (`Native/App`): schema and migration gate, routes, sessions or gateway identity; `Name.main` serves on SQLite, or on PostgreSQL with `LEANAPP_POSTGRES_URL` (`Native/PostgresApp`) |
 | In-memory runs | `LeanApi.Memory` (`Core/Memory`) |
 
 ### Audiences
@@ -102,6 +102,26 @@ table. The gateway forwards a shared secret, the user id and the verified claims
 (`LEANAPP_GATEWAY_SECRET` overrides the secret). The `Subject` is `Tokens.digest userId`. A
 request with no gateway headers is anonymous; a wrong secret or malformed identity is `401`. An
 empty secret verifies nothing (fail closed).
+
+### External work
+
+```lean
+-- impl/: the implementation, never in the spec.
+instance : ExternalImpl SimEngine where
+  run draft progress := do
+    discard <| progress.emit .compiling
+    if ← progress.isCancelled then return .cancelled
+    …
+```
+
+A command that calls `External.run C` runs in three phases (`Native/External`): its reads in one
+snapshot up to the call (no writer admission; actor resolution included), the call outside any
+transaction (progress frames, `.timedOut` after `ExternalCap.timeoutMs`, `.cancelled` when the
+client disconnects), then the rest under writer admission with `Clock.now` sampled there. Reads
+before the call come from the snapshot. `Accept: text/event-stream` or `application/x-ndjson`
+streams `progress` frames and one terminal `result`/`error` frame (`{status, body, code?}`, as
+`Fetch.mjs` reads them); anything else gets one buffered reply. `app%` fails to compile when an
+operation uses a capability with no `ExternalImpl` instance in scope.
 
 ## Surface B: the proved bridge (kept)
 

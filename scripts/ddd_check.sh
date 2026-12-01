@@ -30,9 +30,11 @@ run build lake build LeanApi LeanContract LeanApiCore TestsCore TestsNative \
 run leanapi_tests .lake/build/bin/leanapi_tests
 run core_tests .lake/build/bin/leanapi_core_tests
 run rejections python3 scripts/check_core_fixtures.py
+run contract_closure lake env lean scripts/ContractClosure.lean
+run contract_codegen node scripts/check_contract_codegen.mjs
 run typed_query_client lake env lean --run TestsNative/QueryBinding.lean .lake/typed-query-fixture
 run typed_query_fetch node scripts/check_query_bindings.mjs .lake/typed-query-fixture
-for check in http contract prepared kdf read command routes post; do
+for check in http contract prepared kdf read command routes post external; do
   run "native_$check" .lake/build/bin/leanapi_native_checks "$check"
 done
 run http_fetch node scripts/ddd_http_fetch.mjs
@@ -51,12 +53,12 @@ imports=$(grep -rnE '^import (LeanReact|LeanJS|LeanApp)' --include='*.lean' . | 
 requires=$(grep -A1 '^\[\[require\]\]' lakefile.toml | grep -ciE 'name = "(leanreact|leanjs)"')
 requires=$((requires + $(grep -ciE '"name": "(leanreact|leanjs)"' lake-manifest.json)))
 echo "-- imports of LeanReact/LeanJS/LeanApp: $imports; leanreact requires: $requires" >> "$summary"
-general=$(grep -rniEw 'partiful|party|parties|rsvps?|persons?|people|guests?|attendees?|guestlist|the post' \
+general=$(grep -rniEw 'partiful|party|parties|rsvps?|persons?|people|guests?|attendees?|guestlist|tsim|tsimapp|the post' \
   LeanApi/Core LeanApi/Core.lean LeanApi/Native LeanApi/Native.lean LeanApi/Publication LeanApi/Publication.lean \
   LeanContract LeanContract.lean | wc -l | tr -d ' ')
 echo "-- generality hits in library code: $general" >> "$summary"
-for log in core_tests leanapi_tests native_routes native_post counter_acceptance shop_acceptance library_acceptance \
-    migration_acceptance curl_acceptance partiful_api_acceptance rejections; do
+for log in core_tests leanapi_tests native_routes native_post native_external contract_closure contract_codegen \
+    counter_acceptance shop_acceptance library_acceptance migration_acceptance curl_acceptance partiful_api_acceptance rejections; do
   echo "   $log: $(grep -aE 'PASS|passed' "$logs/ddd-check-$log.log" | tail -1)" >> "$summary"
 done
 df -h . | tail -1 >> "$summary"
