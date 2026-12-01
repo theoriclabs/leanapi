@@ -11,10 +11,10 @@ rev = "v0.1.1"
 # Keep the dependency pins compatible with the Lean version in lean-toolchain.
 
 # Persistence and the portable data model (`LeanDb.Model`, `LeanDb.Native`, `LeanDb.Postgres`).
-# Local v0.11.0 pin prior to upstream tag push (switch back to git = "https://github.com/theoriclabs/LeanDB", rev = "v0.11.0" on push).
 [[require]]
 name = "leandb"
-path = "/Users/harshwork/code/LeanDB"
+git = "https://github.com/theoriclabs/LeanDB"
+rev = "v0.11.0"
 
 # Wire codecs and checked value types (`Ontology`).
 [[require]]
