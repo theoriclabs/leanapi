@@ -1,4 +1,4 @@
-import LeanApi.Core.Flow
+import LeanApi.Core.Rule
 import Lean.Elab.Tactic.Basic
 
 /-! # Operations as ordinary Lean
@@ -83,10 +83,19 @@ def ReadOp.mapError (f : ε → δ) (op : ReadOp ε α) : ReadOp δ α := Flow.m
 instance : Inhabited (Op ε Unit) := ⟨Flow.pure ()⟩
 instance : Inhabited (ReadOp ε Unit) := ⟨Flow.pure ()⟩
 
+/- Rules (`LeanApi.Core.Rule`): `validate` lifts a `Rule ε p` into `Op ε` and `ReadOp ε`. -/
+instance : MonadValidate ε (Op ε) := ⟨Flow.ofRule⟩
+instance : MonadValidate ε (ReadOp ε) := ⟨Flow.ofRule⟩
+
+/-- `validate` inside a read-only operation. -/
+def ReadOp.validate (rule : Rule ε p) : ReadOp ε (PLift p) := LeanApi.Core.validate rule
+
 /-- Check a decidable proposition; hand back its proof, or fail the operation with `err`.
 `let ⟨h⟩ ← require p .err` binds `h : p`. -/
+@[deprecated validate "declare the rule with its failure, `Rule.check p err`, and enforce it with `validate`" +typeChanged (since := "0.8.0")]
 def «require» (p : Prop) [Decidable p] (err : ε) : Op ε (PLift p) := Flow.check p inferInstance err
 /-- `require` inside a read-only operation. -/
+@[deprecated ReadOp.validate "declare the rule with its failure, `Rule.check p err`, and enforce it with `validate`" +typeChanged (since := "0.8.0")]
 def ReadOp.«require» (p : Prop) [Decidable p] (err : ε) : ReadOp ε (PLift p) := Flow.check p inferInstance err
 
 /-- Server time, sampled by the runtime when the request is interpreted (after writer
@@ -95,11 +104,18 @@ def Clock.now : Op ε Now := Flow.bind (Flow.request .now) fun time => Flow.pure
 /-- Snapshot time inside a read-only operation. -/
 def ReadOp.now : ReadOp ε Now := Flow.bind (Flow.request .now) fun time => Flow.pure ⟨time⟩
 
-/-- Lets the `require p err` surface work in both `Op` and `ReadOp` do-blocks. -/
+/-- External work of capability `C` (`LeanApi.Core.Capability`): the runtime runs it after
+the operation's snapshot reads and before its writes, outside any transaction, streaming its
+progress and honoring its timeout and a client cancel. At most one per operation, and no write
+may come before it (checked at publication: `op.write_before_external`). Only `Op` can call it. -/
+def External.run (C : Type) [ExternalCap C] (request : ExternalCap.Request C) : Op ε (ExternalOutcome C) :=
+  Flow.request (.external request)
+
+/-- Lets the legacy `require p err` surface work in both `Op` and `ReadOp` do-blocks. -/
 class MonadRequire (ε : outParam Type) (m : Type → Type 1) where
   requireWith : (p : Prop) → Decidable p → ε → m (PLift p)
-instance : MonadRequire ε (Op ε) := ⟨fun p decision err => @«require» ε p decision err⟩
-instance : MonadRequire ε (ReadOp ε) := ⟨fun p decision err => @ReadOp.«require» ε p decision err⟩
+instance : MonadRequire ε (Op ε) := ⟨fun p decision err => Flow.check p decision err⟩
+instance : MonadRequire ε (ReadOp ε) := ⟨fun p decision err => Flow.check p decision err⟩
 
 /-- `Decidable p`, unfolding definitions such as `def MayEdit … : Prop := …` as needed. -/
 partial def decidableByUnfolding (p : Lean.Expr) : Lean.MetaM Lean.Expr := do
@@ -134,9 +150,18 @@ instance : HasTypeId Empty := ⟨{ packageName := "lean", name := "Empty" }⟩
 instance : Domain Empty := { typeId := { packageName := "lean", name := "Empty" }, cases := [] }
 instance : Wire Empty := ⟨enumCodec { packageName := "lean", name := "Empty" } [] (fun value => nomatch value)⟩
 
-/-- `require p err` in `Op`/`ReadOp`; decides `p` by unfolding authored rule definitions. -/
+/-- `require p err` in `Op`/`ReadOp`; decides `p` by unfolding authored rule definitions.
+Deprecated since 0.8.0: declare the rule with its failure and enforce it with `validate`. -/
 scoped syntax (name := requireTerm) "require " term:max term:max : term
-macro_rules (kind := requireTerm)
-  | `(require $p $err) => `(LeanApi.Core.MonadRequire.requireWith $p (by first | infer_instance | domain_decidable) $err)
+
+open Lean Elab Term in
+@[term_elab requireTerm] def elabRequire : TermElab := fun stx expectedType? => do
+  match stx with
+  | `(require%$tk $p $err) =>
+    if (← getOptions).getBool `linter.deprecated true then
+      logWarningAt tk "`require p err` has been deprecated (since 0.8.0): declare the rule with its failure, `Rule.check p err`, and enforce it with `validate`"
+    let expanded ← `(LeanApi.Core.MonadRequire.requireWith $p (by first | infer_instance | domain_decidable) $err)
+    withMacroExpansion stx expanded <| elabTerm expanded expectedType?
+  | _ => throwUnsupportedSyntax
 
 end LeanApi.Core

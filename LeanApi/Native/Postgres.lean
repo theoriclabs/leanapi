@@ -25,6 +25,8 @@ private def pgCommandAlgebra {s Scope E} [IsSchema s] (env : Env) :
     | .hashPassword _ => throw (fault "app.accounts_required" : Contract.CallError E)
     | @RequestF.verifyCredential _ _ _ _ _ _ _ _ _ _ => throw (fault "app.accounts_required" : Contract.CallError E)
     | @RequestF.startSession _ _ _ _ _ _ _ => throw (fault "app.accounts_required" : Contract.CallError E)
+    -- TODO(THE-288): the three-phase external runtime (`ExternalImpl`); fail closed until then.
+    | @RequestF.external _ _ _ _ _ => throw (fault "external.unsupported" : Contract.CallError E)
 
 private def publicQueryProgram {s I O E} [IsSchema s]
     (operation : LeanApi.Core.Operation .query (fun _ => Unit) I O E)

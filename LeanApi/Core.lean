@@ -2,9 +2,12 @@ import LeanContract
 import LeanContract.Envelope
 import LeanContract.Http
 import LeanApi.Publication
+import LeanApi.Core.Capability
 import LeanApi.Core.Flow
+import LeanApi.Core.Rule
 import LeanApi.Core.Op
 import LeanApi.Core.Auth
+import LeanApi.Core.Principal
 import LeanApi.Core.Publish
 import LeanApi.Core.Api
 import LeanApi.Core.Memory
@@ -21,10 +24,13 @@ structure SignedIn where
   id : Ref Member
   deriving Principal
 
+def Book.onShelf (now : Now) (b : Row Book) : Rule BorrowError (MayBorrow now b) :=
+  Rule.check _ .unavailable
+
 def borrow (me : SignedIn) (book : Ref Book) : Op BorrowError (Ref Loan) := do
   let some b ← Book.find book | throw .notFound
   let now ← Clock.now
-  let ⟨onShelf⟩ ← require (MayBorrow now b) .unavailable
+  let ⟨onShelf⟩ ← validate (Book.onShelf now b)
   …
 
 def api : Api := [
@@ -33,19 +39,27 @@ def api : Api := [
 ]
 ```
 
+* `LeanApi.Core.Capability` — `ExternalCap C` (typed external work: request, response,
+  progress, failure, timeout) and `ExternalOutcome C`.
 * `LeanApi.Core.Flow` — the operation IR: `RequestF` embeds LeanDB's `StorageRequest`s and adds
-  the clock and authentication; `Flow`, `Flow.run`, `Algebra`; `Resources` (LeanDB's
-  `StorageResources` plus `auth`), `portableResources`; `Operation`, `FlowMetadata`, `KdfStep`,
-  `CredentialLink`, `RouteInput`.
-* `LeanApi.Core.Op` — `Op`, `ReadOp`, `require`, `Clock.now`, `Now`, `Principal`, the lifts of
-  `DB`/`Query`, `Op.mapError`, the `Empty` codecs.
+  the clock, authentication and external work; `Flow`, `Flow.run`, `Algebra`; `Resources`
+  (LeanDB's `StorageResources` plus `auth`), `portableResources`; `Operation`, `FlowMetadata`,
+  `KdfStep`, `CredentialLink`, `RouteInput`.
+* `LeanApi.Core.Rule` — `Rule ε p`, `Rule.check`, `Rule.error?`, `validate`: a domain rule
+  carries its own failure.
+* `LeanApi.Core.Op` — `Op`, `ReadOp`, `ReadOp.validate`, `External.run`, `Clock.now`, `Now`,
+  `Principal`, the lifts of `DB`/`Query`, `Op.mapError`, the `Empty` codecs; `require`
+  (deprecated since 0.8.0 for `validate`).
 * `LeanApi.Core.Auth` — `Password.hash`, `Auth.startSession`, `credential C.profile C.hash`
   (`C.verify`), `deriving Principal`.
+* `LeanApi.Core.Principal` — gateway identity: `Subject`, `VerifiedClaims`,
+  `ExternalPrincipal`, `deriving ExternalPrincipal`.
 * `LeanApi.Core.Publish` — `derive_operation f`: `f.Input`, `f.Requirements`,
-  `f.bodyWithResources`, `f.operation`.
+  `f.bodyWithResources`, `f.uses`, `f.Progress`, `f.operation`.
 * `LeanApi.Core.Api` — `def api : Api := [post "/x" f, get "/y/:id" g]`, `Endpoint`, typed
   `api.f`.
-* `LeanApi.Core.Memory` — `LeanApi.Memory`: operations in memory.
+* `LeanApi.Core.Memory` — `LeanApi.Memory`: operations in memory, external calls answered by
+  typed mocks (`ExternalMock.of`) in three phases.
 * `LeanContract` (operation contracts, codecs, the HTTP envelope, client generation) and
   `LeanApi.Publication` (the application assembly operations publish into) are imported too.
 

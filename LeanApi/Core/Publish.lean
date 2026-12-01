@@ -1,4 +1,4 @@
-import LeanApi.Core.Auth
+import LeanApi.Core.Principal
 
 /-! # Publishing a plain operation (contract derivation)
 
@@ -9,7 +9,8 @@ operation contract off the type of an ordinary `def`:
 def borrow (me : Signed) (book : Ref Book) : Op BorrowError (Ref Loan) := …
 ```
 
-* the parameter whose type is a `Principal` (or `Option` of one) is the actor, never input;
+* the parameter whose type is a `Principal` or an `ExternalPrincipal` (or `Option` of one) is
+  the actor, never input;
 * every other explicit parameter becomes a field of the generated `borrow.Input` record;
 * `Op ε α` publishes a command, `ReadOp ε α` a query; `ε` is the closed error, `α` the output.
 
@@ -25,9 +26,16 @@ f.flowWithResources     : {resources} → f.Requirements resources → {Scope} �
 f.Actor                 : Type → Type                -- `fun Scope => SignedIn` (or `Unit`)
 f.bodyWithResources     : {resources} → f.Requirements resources → {Scope} → f.Actor Scope →
                           f.Input → Flow kind Scope ε α resources
+f.uses                  : List Lean.Name             -- external capabilities f calls
+f.Progress              : Type                       -- `ExternalCap.Progress C`, or `Unit`
 f.operation             : Operation kind f.Actor f.Input α ε
 instance : PublishedOperation f kind f.Actor f.Input α ε     -- so `post "/x" f` finds it
 ```
+
+An operation makes at most one external call (`External.run`), and no storage write (or
+session start) may come before it in the body: the runtime runs the call outside the writer
+transaction, after the snapshot reads (`op.write_before_external`). The progress type of the
+call needs a wire codec: the runtime streams it to the client.
 
 `f.flowWithResources` is `f`'s OWN elaborated body, generalized by LeanDB's requirements
 machinery (`LeanDb.Model.Requirements.generalize`) with this layer's targets: the operation
@@ -56,6 +64,16 @@ structure Node where
   detail : String
   failure : Option String := none
   constraints : List String := []
+  /-- A storage write, or a session start (it inserts a session row). -/
+  write : Bool := false
+  /-- The capability of an `external` step. -/
+  capability : Option Lean.Name := none
+
+/-- An `External.run` in a body: the capability's name, the capability and its instance. -/
+structure ExternalCall where
+  capability : Lean.Name
+  type : Expr
+  inst : Expr
 
 private def operationRequests : List (Lean.Name × Contract.OperationKind) :=
   [(``RequestF.now, .query), (``RequestF.hashPassword, .command), (``RequestF.verifyCredential, .command),
@@ -73,12 +91,32 @@ private def requestEntity (c : Lean.Name) (args : Array Expr) : MetaM String := 
   | some (.const t _) => return t.toString
   | _ => return ""
 
-/-- Ordered storage steps, operation requests, guards, and KDF input fields of an operation
-body, collected in a single pass over the request structure. -/
+/-- The failure a rule reports, read off its definition (`Rule.check _ .forbidden`). -/
+partial def ruleFailure? (rule : Expr) (fuel : Nat := 16) : MetaM (Option String) := do
+  let rule := rule.consumeMData
+  let failureOf (err : Expr) : MetaM (Option String) := do
+    let .const c _ := err.consumeMData.getAppFn | return none
+    if (← getEnv).isConstructor c then return some c.getString! else return none
+  if rule.isAppOfArity ``Rule.check 4 then return ← failureOf rule.appArg!
+  if rule.isAppOfArity ``Except.error 3 then return ← failureOf rule.appArg!
+  if fuel == 0 || rule.hasLooseBVars then return none
+  match ← unfoldDefinition? rule with
+  | some unfolded => ruleFailure? (← whnfCore unfolded) (fuel - 1)
+  | none => return none
+
+/-- Is the last argument a closed `Rule` (a fully applied `Flow.ofRule`, not the instance's own)? -/
+private def isClosedRule (args : Array Expr) : MetaM Bool := do
+  let some rule := args.back? | return false
+  if rule.hasLooseBVars then return false
+  return (← whnfR (← inferType rule)).isAppOf ``Except
+
+/-- Ordered storage steps, operation requests, guards, external calls and KDF input fields of
+an operation body, collected in a single pass over the request structure. -/
 partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array Bool) (inlined : Expr) :
-    MetaM (Array Node × List KdfStep) := do
+    MetaM (Array Node × List KdfStep × Array ExternalCall) := do
   lambdaTelescope inlined fun binders body => do
     let nodes ← IO.mkRef (#[] : Array Node)
+    let externals ← IO.mkRef (#[] : Array ExternalCall)
     let kdf ← IO.mkRef (#[] : Array KdfStep)
     let kdfError ← IO.mkRef (none : Option String)
     let checkKdf (kind : String) (password : Expr) : MetaM Unit := do
@@ -103,6 +141,18 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
       | _ => return none
     let seen ← IO.mkRef (Std.HashSet.emptyWithCapacity 64 : Std.HashSet Expr)
     let rec visit (e : Expr) : MetaM Unit := do
+      -- Every occurrence of an external call counts, even a repeated one.
+      if e.isAppOfArity ``RequestF.external 5 then
+        let args := e.getAppArgs
+        let type := args[2]!
+        let capability ← match type.getAppFn with
+          | .const name _ =>
+            if type.hasLooseBVars || type.hasFVar then
+              throwError "cannot publish `{f}`: the capability of its `External.run` must be a closed type, not{indentExpr type}"
+            pure name
+          | _ => throwError "cannot publish `{f}`: the capability of its `External.run` must be a declared type, not{indentExpr type}"
+        nodes.modify (·.push { kind := "external", effect := .command, detail := "", capability := some capability })
+        externals.modify (·.push { capability, type, inst := args[3]! })
       if (← seen.get).contains e then return
       seen.modify (·.insert e)
       match e with
@@ -113,7 +163,8 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
           let effect : Contract.OperationKind := match node.access with
             | .command => .command
             | .query => .query
-          nodes.modify (·.push { kind := node.kind, effect, detail := node.entity, constraints := node.constraints })
+          nodes.modify (·.push { kind := node.kind, effect, detail := node.entity, constraints := node.constraints,
+                                 write := effect == .command })
           let referenced := match fn with
             | .const ``StorageRequest.joinViewPage _ => some `U
             | .const ``StorageRequest.linkField _ => some `T
@@ -125,7 +176,7 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
         else if let .const c _ := fn then
           if let some (_, effect) := operationRequests.find? (·.1 == c) then
             let detail ← requestEntity c args
-            nodes.modify (·.push { kind := c.getString!, effect, detail })
+            nodes.modify (·.push { kind := c.getString!, effect, detail, write := c == ``RequestF.startSession })
             if c == ``RequestF.hashPassword then
               if let some pw ← requestNamedArg? c `password args then
                 checkKdf "Password.hash" pw
@@ -135,6 +186,8 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
           else if (c == ``FlowF.check || c == ``Flow.check || c == ``MonadRequire.requireWith) && args.size >= 6 &&
               !args.back!.hasLooseBVars then
             nodes.modify (·.push { kind := "require", effect := .query, detail := "", failure := ← failureOf args.back! })
+          else if (c == ``validate && args.size == 5) || (c == ``Flow.ofRule && (← isClosedRule args)) then
+            nodes.modify (·.push { kind := "validate", effect := .query, detail := "", failure := ← ruleFailure? args.back! })
           else if (c == ``FlowF.fail || c == ``Flow.fail || c == ``MonadExcept.throw || c == ``MonadExceptOf.throw) &&
               args.size ≥ 4 && !args.back!.hasLooseBVars then
             nodes.modify (·.push { kind := "throw", effect := .query, detail := "", failure := ← failureOf args.back! })
@@ -152,7 +205,30 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
     visit body
     if let some problem ← kdfError.get then
       throwError "cannot publish `{f}`: {problem}, so the runtime cannot run the KDF before writer admission"
-    return (← nodes.get, (← kdf.get).toList)
+    return (← nodes.get, (← kdf.get).toList, ← externals.get)
+
+/-- The body with its `let`s inlined at their uses. The `do` notation binds the code after a
+`match` as a `let` (a join point) ahead of the `match`; inlined, every step comes after the
+steps that run before it. -/
+def inlineJoinPoints (e : Expr) : MetaM Expr :=
+  Meta.transform e (pre := fun
+    | .letE _ _ value body _ => return .visit (body.instantiate1 value)
+    | _ => return .continue)
+
+/-- An operation makes at most one external call (`nodes`, every occurrence), and nothing before
+it writes (`ordered`, the nodes of the body with its join points inlined): the runtime runs the
+call outside the writer transaction, between the snapshot reads and the writes. -/
+def checkExternalCalls (f : Lean.Name) (nodes ordered : Array Node) : MetaM Unit := do
+  let calls := nodes.filter (·.kind == "external")
+  if calls.size > 1 then
+    let names := ", ".intercalate (calls.toList.filterMap (·.capability) |>.map (·.toString))
+    throwError "cannot publish `{f}`: it calls `External.run` {calls.size} times ({names}); an operation makes at most one external call"
+  let nodes := ordered
+  if let some index := nodes.findIdx? (·.kind == "external") then
+    if let some write := (nodes.extract 0 index).find? (·.write) then
+      let target := if write.detail.isEmpty then "" else s!" `{write.detail}`"
+      let capability := ((nodes[index]?).bind (·.capability)).getD .anonymous
+      throwError "cannot publish `{f}`: op.write_before_external: it writes{target} (`{write.kind}`) before `External.run {capability}`. The external call runs outside the writer transaction, after the reads; every write must come after it"
 
 /-- A parameter of a published function. -/
 structure Parameter where
@@ -161,10 +237,11 @@ structure Parameter where
   actor : Bool
   deriving Inhabited
 
-/-- Is `type` an actor (a `Principal` instance, or `Option` of one)? -/
+/-- Is `type` an actor (a `Principal` or `ExternalPrincipal` instance, or `Option` of one)? -/
 def isActorType (type : Expr) : MetaM Bool := do
   let candidate := if type.isAppOfArity ``Option 1 then type.appArg! else type
-  return (← synthInstance? (mkApp (mkConst ``Principal) candidate)).isSome
+  if (← synthInstance? (mkApp (mkConst ``Principal) candidate)).isSome then return true
+  return (← synthInstance? (mkApp (mkConst ``ExternalPrincipal) candidate)).isSome
 
 /-- Shape of a published function: parameters, kind, error and output. -/
 structure Shape where
@@ -191,7 +268,7 @@ def shapeOf (f : Lean.Name) : MetaM Shape := do
         throwError "cannot publish `{f}`: the type of parameter `{decl.userName}` depends on another parameter"
       let actor ← isActorType decl.type
       if actor then actors := actors + 1
-      if actors > 1 then throwError "cannot publish `{f}`: at most one actor (`SignedIn`/`Option SignedIn`) parameter is supported"
+      if actors > 1 then throwError "cannot publish `{f}`: at most one actor (`SignedIn`/`Option SignedIn`, or an `ExternalPrincipal`) parameter is supported"
       params := params.push { name := decl.userName.eraseMacroScopes, type := decl.type, actor }
     if error.hasAnyFVar (fun fvar => args.contains (.fvar fvar)) || output.hasAnyFVar (fun fvar => args.contains (.fvar fvar)) then
       throwError "cannot publish `{f}`: the error and output types must not depend on the arguments"
@@ -247,9 +324,35 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
         { Target := $target, targetIdentity := inferInstance,
           parse := fun raw => (Ontology.Ref.parse (T := $target) raw).map $mkIdent',
           reference := $projIdent }))
-  let (nodes, kdf) ← liftTermElabM do
+  let (nodes, kdf, externals) ← liftTermElabM do
     let generalized ← Requirements.generalize targets f (f ++ `flowWithResources)
-    scanFlow f (shape.params.map (·.name)) (shape.params.map (·.actor)) generalized.inlined
+    let names := shape.params.map (·.name)
+    let actors := shape.params.map (·.actor)
+    let (nodes, kdf, externals) ← scanFlow f names actors generalized.inlined
+    let ordered ← if externals.isEmpty then pure nodes
+      else pure (← scanFlow f names actors (← inlineJoinPoints generalized.inlined)).1
+    checkExternalCalls f nodes ordered
+    return (nodes, kdf, externals)
+  -- f.uses and f.Progress: the capability it calls, and what that call streams.
+  let usesIdent := LeanApi.Core.Declarations.rootIdent (f ++ `uses)
+  let progressIdent := LeanApi.Core.Declarations.rootIdent (f ++ `Progress)
+  let uses := (externals.map (·.capability)).toList.eraseDups
+  let usesTerms : Array Term := uses.toArray.map fun name => quote name
+  elabCommand (← `(def $usesIdent : List Lean.Name := [$usesTerms,*]))
+  -- `f.Progress` is `ExternalCap.Progress C`, reduced through the instance (so instance search
+  -- sees the type itself, e.g. its `Wire`), or `Unit`.
+  let progressType ← match externals[0]? with
+    | none => pure (mkConst ``Unit)
+    | some call => liftTermElabM <| whnf (mkApp2 (mkConst ``ExternalCap.Progress) call.type call.inst)
+  if let some call := externals[0]? then
+    Deriving.ensureWire progressType
+    unless ← liftTermElabM (return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) progressType)).isSome) do
+      throwErrorAt ref "cannot publish `{f}`: the progress type {← liftTermElabM (ppExpr progressType)} of `External.run {call.capability}` has no wire codec; the runtime streams it to the client"
+  liftTermElabM do
+    Requirements.addDefinition (f ++ `Progress) (mkSort Level.one) progressType
+    setReducibleAttribute (f ++ `Progress)
+  let progress ← if externals.isEmpty then pure none
+    else pure (some (← liftTermElabM (ppExpr progressType)).pretty)
   -- bodyWithResources {resources} requirements {Scope} actor input := flowWithResources … (actor | input.field)…
   liftTermElabM do
     let flow := mkConst (f ++ `flowWithResources)
@@ -284,7 +387,11 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
       | none => `(none)
     let constraintTerms : Array Term := n.constraints.toArray.map fun s => quote s
     let eff := kindTerm n.effect
-    `({ kind := $(quote n.kind), effect := $eff, detail := $(quote n.detail), failure := $failTerm, constraints := [$constraintTerms,*] })
+    let capabilityTerm ← match n.capability with
+      | some name => `(some $(quote name))
+      | none => `(none)
+    `({ kind := $(quote n.kind), effect := $eff, detail := $(quote n.detail), failure := $failTerm,
+        constraints := [$constraintTerms,*], capability := $capabilityTerm })
   let pos := (ref.getPos?.map fun position => position.byteIdx).getD 0
   let location := (← getEnv).mainModule.toString.replace "." "/" ++ ".lean:" ++ toString pos
   let kdfTerms : Array Term ← kdf.toArray.mapM fun
@@ -299,6 +406,10 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
   let actorIdent := rootIdent (f ++ `Actor)
   let errorTerm ← liftTermElabM <| delabTerm shape.error
   let outputTerm ← liftTermElabM <| delabTerm shape.output
+  let progressTerm ← match progress with
+    | some text => `(some $(quote text))
+    | none => `(none)
+  let progressCodecTerm ← if progress.isSome then `(some Ontology.Wire.codec) else `(none)
   elabCommand (← `(def $opIdent : LeanApi.Core.Operation $kind $actorIdent $inputIdent ($outputTerm) ($errorTerm) :=
     { contract := Contract.Operation.ofValidated $kind $identity (by decide),
       Requirements := $reqIdent,
@@ -307,7 +418,10 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
       metadata := {
         identity := $identity, kind := $kind, failures := [$failureTerms,*],
         source := $(quote location), actor := $(quote actorText),
-        nodes := [$nodeTerms,*], establishesSession := $(quote session), kdf := [$kdfTerms,*] } }))
+        nodes := [$nodeTerms,*], establishesSession := $(quote session), kdf := [$kdfTerms,*],
+        uses := $usesIdent, progress := $progressTerm },
+      Progress := $progressIdent,
+      progressCodec := $progressCodecTerm }))
   -- `post "/x" f` / `get "/x" f` find the operation through the function value.
   if (← getEnv).contains `LeanApi.Core.PublishedOperation then
     let fIdent := rootIdent f
