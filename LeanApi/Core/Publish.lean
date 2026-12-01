@@ -307,6 +307,78 @@ def failuresOf (error : Expr) : MetaM (List String) := do
     | _ => return []
   | _ => return []
 
+/-! ## Codecs of published value types
+
+LeanDB derives the codec of a value type reached from a derived record or variant only when the
+type is declared in the current module (`Deriving.ensureWire`). A domain usually declares its
+closed failures in one module (`Domain.lean`) and publishes the operations that report them in
+another (`Api.lean`). A failure with payload variants cannot carry `deriving Domain` (golden spec,
+trade-off 5: `PaymentError.declined (code : String) (retryAfter : Option Nat)`), so its codec is
+derived when publication reaches it, here, in the publishing module. -/
+
+private def hasWire (ty : Expr) : CommandElabM Bool := liftTermElabM do
+  return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) ty)).isSome
+
+/-- Is `c` declared in the domain of the published function `f`: under `f`'s root namespace
+(`Shop.PaymentError` for `Shop.checkout`), or, for a function at the root namespace, in
+a module of the same library (the same root module) as the publishing one? Framework types
+(`Ontology`, `LeanDb`, `LeanApi`, Lean's own) are never in an app's domain. -/
+private def inDomain (env : Environment) (f c : Lean.Name) : Bool :=
+  let root := fun (name : Lean.Name) => name.components.head?
+  if !f.getPrefix.isAnonymous then root f == root c
+  else match env.getModuleIdxFor? c with
+    | some index => (env.header.moduleNames[index.toNat]?.bind root) == root env.mainModule
+    | none => false
+
+/-- An imported closed inductive of `f`'s domain whose codec publication may derive: monomorphic,
+not a structure (a record declares `deriving Domain` itself; and a structure such as `Subject`,
+`PasswordHash` or an actor is deliberately codec-free), not an entity, and with no private
+constructor (a decoder must not build what its declaration keeps private). -/
+private def derivableImport (env : Environment) (f c : Lean.Name) : Bool :=
+  match env.find? c with
+  | some (.inductInfo info) =>
+    (env.getModuleIdxFor? c).isSome && inDomain env f c && info.numParams == 0 && info.numIndices == 0 &&
+      info.levelParams.isEmpty && !isStructure env c && !info.isRec &&
+      !(LeanDb.Model.Deriving.entityDeclarations.getState env).any (·.name == c) &&
+      info.ctors.all (!isPrivateName ·)
+  | _ => false
+
+/-- The imported types reachable from `ty` that need a codec derived here, each after the
+imported types its constructors carry. -/
+private partial def importedCodecs (f : Lean.Name) (ty : Expr) : CommandElabM (Array Lean.Name) := do
+  let order ← IO.mkRef (#[] : Array Lean.Name)
+  let visited ← IO.mkRef ({} : NameSet)
+  let rec visit (ty : Expr) : CommandElabM Unit := do
+    let env ← getEnv
+    for c in ty.getUsedConstants do
+      if (← visited.get).contains c then continue
+      visited.modify (·.insert c)
+      unless derivableImport env f c do continue
+      if ← hasWire (mkConst c) then continue
+      let some (.inductInfo info) := env.find? c | continue
+      for ctor in info.ctors do
+        let fields ← liftTermElabM <| forallTelescopeReducing (← getConstInfo ctor).type fun args _ =>
+          args.mapM fun arg => (inferType arg : MetaM Expr)
+        for field in fields do visit field
+      order.modify (·.push c)
+  visit ty
+  order.get
+
+/-- The codec of a value type a published operation reaches (its error, output, inputs or
+progress): LeanDB derives this module's own types; an imported closed inductive of the
+function's domain (a payload variant, published from another module) gets its
+`Domain` and `Wire` instances derived here, by LeanDB's own derivation, so they are identical to
+what `deriving Domain` would give. They are declared under a namespace named after this module,
+so two modules that publish the same imported type never declare the same instance name. -/
+def ensurePublishedWire (f : Lean.Name) (ty : Expr) : CommandElabM Unit := do
+  Deriving.ensureWire ty
+  if ← hasWire ty then return
+  for c in ← importedCodecs f ty do
+    unless ← hasWire (mkConst c) do
+      let ns := c.getPrefix ++ `publishedCodecs ++ (← getEnv).mainModule
+      LeanApi.Core.Declarations.withRootNamespace ns <|
+        Deriving.deriveOne c false (allowPayload := true)
+
 private def kindTerm : Contract.OperationKind → Term
   | .command => mkIdent ``Contract.OperationKind.command
   | .query => mkIdent ``Contract.OperationKind.query
@@ -323,11 +395,12 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) (wholeInput : Bool := false)
   let shape ← liftTermElabM <| shapeOf f
   if wholeInput && (shape.params.filter (!·.actor)).size != 1 then
     throwErrorAt ref "cannot publish `{f}` with its argument as the whole input: it must take exactly one argument besides the actor"
-  -- Wire codecs for authored value types (error, output, inputs) declared in this module.
-  Deriving.ensureWire shape.error
-  Deriving.ensureWire shape.output
+  -- Wire codecs for authored value types (error, output, inputs): this module's own, and the
+  -- domain's imported closed inductives (`ensurePublishedWire`).
+  ensurePublishedWire f shape.error
+  ensurePublishedWire f shape.output
   for param in shape.params do
-    unless param.actor do Deriving.ensureWire param.type
+    unless param.actor do ensurePublishedWire f param.type
   for (what, ty) in [("error", shape.error), ("output", shape.output)] ++
       (shape.params.filter (!·.actor)).toList.map (fun p => (s!"argument `{p.name}`", p.type)) do
     unless ← liftTermElabM (return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) ty)).isSome) do
@@ -380,7 +453,7 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) (wholeInput : Bool := false)
     | none => pure (mkConst ``Unit)
     | some call => liftTermElabM <| whnf (mkApp2 (mkConst ``ExternalCap.Progress) call.type call.inst)
   if let some call := externals[0]? then
-    Deriving.ensureWire progressType
+    ensurePublishedWire f progressType
     unless ← liftTermElabM (return (← synthInstance? (mkApp (mkConst ``Ontology.Wire) progressType)).isSome) do
       throwErrorAt ref "cannot publish `{f}`: the progress type {← liftTermElabM (ppExpr progressType)} of `External.run {call.capability}` has no wire codec; the runtime streams it to the client"
   liftTermElabM do
