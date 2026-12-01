@@ -1,5 +1,5 @@
 name = "leanapi"
-version = "0.7.0"
+version = "0.8.0"
 defaultTargets = ["LeanApi", "PolicyView", "Helpdesk", "Billing", "Scheduling", "TeamsDemo"]
 
 # Crypto dependency (M2), pinned by tag.

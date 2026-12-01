@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.8.0)
+## 0.8.0 - 2026-11-30
 
 - **Rules carry their failure** (`LeanApi.Core.Rule`): a domain rule is a value, `Rule ε p := Except ε (PLift p)`, written `Rule.check _ .err` under its declared type. `validate` enforces it in an `Op` or a `ReadOp` (`let ⟨h⟩ ← validate r` binds `h : p`); `Rule.error?` reads it anywhere else, such as a browser form. Publication records each `validate` step with its failure. `require`, `ReadOp.require` and the scoped `require p err` syntax are deprecated: they chose the proposition and its error separately at each call site.
 - **Typed external work** (`LeanApi.Core.Capability`): `ExternalCap C` declares a capability's request, response, progress, failure and timeout; `External.run C request : Op ε (ExternalOutcome C)` calls it, and the operation handles `.ok`, `.failed`, `.timedOut` and `.cancelled`. It is a `.command` request, so a `ReadOp` cannot call it. Publication allows one call per operation, rejects a write before it (`op.write_before_external`), and generates `f.uses` and `f.Progress`; `Operation` and `Endpoint` carry the progress type and its codec (`Unit` and none by default). `LeanApi.Memory.command` runs such an operation in three phases (snapshot reads, the call answered by a typed `ExternalMock`, then the writes) and also guards the write order and the single call. The native runtime runs such an operation in the same three phases (see the THE-288 entry below).
