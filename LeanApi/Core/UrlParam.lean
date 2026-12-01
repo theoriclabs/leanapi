@@ -85,6 +85,16 @@ instance : QueryParam OrderDir := .ofText
 
 instance [inner : QueryParam α] : QueryParam (Option α) := inner.optional
 
+/-- A field with a declared default (`limit : Nat := 40` in a view's `X.Params`): omitting the
+query parameter selects the default; a present one is decoded as usual. -/
+@[instance_reducible] def QueryParam.withDefault (inner : QueryParam α) (default : α) : QueryParam α where
+  encodeQuery := inner.encodeQuery
+  decodeQuery
+    | none => .ok default
+    | some text => inner.decodeQuery (some text)
+  isOptional := true
+  enumValues? := inner.enumValues?
+
 /-- The wire spelling of a `deriving Domain` enum. Used only after checking that the
 type is a closed enum. Ordinary Domain records and payload-bearing variants get no
 blanket URL codec. -/
@@ -130,6 +140,28 @@ partial def resolveQueryParam? (type : Expr) : MetaM (Option Expr) := do
     if (Deriving.enumDeclarations.getState (← getEnv)).contains name then
       return some (← mkAppOptM ``enumQueryParam #[some type, none, none])
   return none
+
+open Lean Meta in
+/-- The query codec of field `field : type` of the input record `input`. A field with a
+declared default value (a view's `order`, `dir`, `limit`) may be omitted: the default applies
+(`QueryParam.withDefault`). Generated operation inputs declare no defaults, so their fields
+keep the codec of their type. -/
+def resolveFieldQueryParam? (input : Expr) (field : String) (type : Expr) : MetaM (Option Expr) := do
+  let some codec ← resolveQueryParam? type | return none
+  let .const structName _ := (← whnf input).getAppFn | return some codec
+  let defaultFn := structName ++ Name.mkSimple field ++ `_default
+  let some info := (← getEnv).find? defaultFn | return some codec
+  -- Only a closed default (no structure parameters, no other fields) is a constant value.
+  unless info.levelParams.isEmpty && !(← whnfR info.type).isForall do return some codec
+  unless ← isDefEq info.type type do return some codec
+  if (← whnfR type).isAppOfArity ``Option 1 then return some codec
+  let some value := info.value? | return some codec
+  -- The default's value itself (`40`, `.asc`), not the `_default` constant: Lean 4.36's code
+  -- generator fails its IR check ("unknown join point") when a specialized route binding
+  -- references a structure's `_default` declaration, whose value is wrapped in `id`.
+  let value := if value.isAppOfArity ``id 2 then value.appArg! else value
+  if value.hasLooseBVars || value.hasFVar || value.hasMVar then return some codec
+  return some (← mkAppM ``QueryParam.withDefault #[codec, value])
 
 /-- Reuse the route elaborator's checked codec for a derived closed enum in a typed client. -/
 elab "query_param% " ty:term : term => do

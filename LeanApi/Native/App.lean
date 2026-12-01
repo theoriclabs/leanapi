@@ -3,6 +3,7 @@ import LeanApi.Native.Runtime
 import LeanApi.Native.Routes
 import LeanApi.Native.Principal
 import LeanApi.Native.AuthDeriving
+import LeanApi.Native.Gateway
 import LeanDb.Typed.Gate
 import LeanContract.Generate
 
@@ -17,6 +18,11 @@ app% server where
 
 -- An API with no accounts.
 app% counters where
+  api := api
+
+-- Users signed in at a gateway (an identity provider at the edge): no password table.
+app% site where
+  authentication := gateway Viewer
   api := api
 
 def main (args : List String) : IO UInt32 := server.main args
@@ -359,6 +365,60 @@ def PublicApp.serve {s} [IsSchema s] (app : PublicApp s) (config : AppConfig := 
   let code ← app.main [] config
   unless code == 0 do IO.Process.exit code.toUInt8
 
+/-! ## Apps with a gateway
+
+`app% Name where authentication := gateway Viewer api := api` serves a portable `Api` whose users
+sign in at a gateway: no credential, password or session table. The actor of each operation
+(`Viewer`, `Option Viewer`) is built from the claims the gateway forwarded and the runtime
+verified (`LeanApi.Native.Gateway`); the gateway's identity headers and shared secret are runtime
+configuration (`GatewayConfig`, `LEANAPP_GATEWAY_SECRET`). -/
+
+/-- An app whose users sign in at a gateway: the api's routes over schema `s`, their actor the
+`ExternalPrincipal` type `Actor`, and the schema's migrations. -/
+structure GatewayApp (s : Type) [IsSchema s] (Actor : Type) : Type 1 where
+  build : GatewayConfig → Contract.Http.Codecs → Ontology.Validation (Application s)
+  /-- The published operations with their routes, in api order. -/
+  descriptions : List (LeanApi.Publication.PublicOperation × Contract.Http.ErrorStatus × RouteBinding)
+  /-- Declared schema migrations (`migration%`), handed to LeanDB's startup gate. -/
+  migrations : List LeanDb.SchemaMigration := []
+  /-- Extra GET routes (LeanReact's pages and assets); see `PageRoute`. -/
+  pages : List PageRoute := []
+  /-- The host owns any shared listener supplied here. -/
+  http : DbConns → HttpOptions := fun _ => {}
+
+def GatewayApp.emitClient {s A} [IsSchema s] (app : GatewayApp s A) (out : System.FilePath) : IO Unit :=
+  emitRouteClient app.descriptions out
+
+/-- Open the database, build the exact publication for `gateway` and run `k` with the service. -/
+def GatewayApp.withService {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig)
+    (gateway : GatewayConfig) (k : Service → IO α) : IO α := do
+  let codecs ← contractCodecs
+  if config.postgresUrl.isSome then throw (IO.userError "this app has no PostgreSQL publication")
+  let dc ← DbConns.open config.database (IsSchema.specs s) 2
+  try
+    match app.build gateway codecs with
+    | .error errors =>
+      throw (IO.userError s!"app publication assembly failed: {errors.toList.map fun error => (error.code, error.params)}")
+    | .ok publication =>
+      let api := publication.routes dc (clock config.clockFile) executePrepared (app.http dc)
+      k (routerService (withPages api app.pages) publication.bodyFormat codecs)
+  finally dc.close
+
+/-- The executable: `migrate --check` / `migrate`, or the startup gate then the server. The
+gateway configuration's secret may come from `LEANAPP_GATEWAY_SECRET`. -/
+def GatewayApp.main {s A} [IsSchema s] (app : GatewayApp s A) (args : List String)
+    (config : AppConfig := {}) (gateway : GatewayConfig := {}) : IO UInt32 := do
+  let gateway ← gateway.configure
+  runApp s app.migrations app.emitClient
+    (fun config => app.withService config gateway fun service =>
+      LeanApi.serve service { host := config.host, port := config.port })
+    args config
+
+def GatewayApp.serve {s A} [IsSchema s] (app : GatewayApp s A) (config : AppConfig := {})
+    (gateway : GatewayConfig := {}) : IO Unit := do
+  let code ← app.main [] config gateway
+  unless code == 0 do IO.Process.exit code.toUInt8
+
 /-! ## `app%` -/
 
 open Lean Elab Command Meta
@@ -369,9 +429,19 @@ open Lean Elab Command Meta
 syntax appMigration := ident (" := " term)?
 syntax appMigrations := &"migrations" ":=" "[" appMigration,* "]"
 
-/-- The endpoints of a portable `Api` declaration, in order: method, path template and the
-published operation constant `f.operation`. -/
-def apiEndpoints (apiName : Lean.Name) : CommandElabM (Array (String × String × Lean.Name)) := do
+/-- One endpoint of a portable `Api` declaration. -/
+structure ApiEntry where
+  method : String
+  template : String
+  /-- The published operation constant `f.operation`. -/
+  operation : Lean.Name
+  /-- The endpoint constant the api lists (`api.f`, or `api.f.endpoint` for a templated path). -/
+  constant : Lean.Name
+  /-- The audience it declares (`publish`/`post`/`get <audience>`), if any. -/
+  audience : Option LeanApi.Core.Audience := none
+
+/-- The endpoints of a portable `Api` declaration, in order, with their audiences. -/
+def apiEntries (apiName : Lean.Name) : CommandElabM (Array ApiEntry) := do
   let some value := (← getConstInfo apiName).value? | throwError "{apiName} has no definition"
   let env ← getEnv
   let mut result := #[]
@@ -379,6 +449,15 @@ def apiEndpoints (apiName : Lean.Name) : CommandElabM (Array (String × String �
     let some info := env.find? constant | continue
     unless info.type.getAppFn.isConstOf ``LeanApi.Core.Endpoint do continue
     let some body := info.value? | throwError "{constant} has no definition"
+    -- `Endpoint.withAudience audience cache route`: an entry with an audience.
+    let (body, audience) := if body.isAppOfArity ``LeanApi.Core.Endpoint.withAudience 6 then
+        let audience := match body.getAppArgs[3]!.constName? with
+          | some (.str _ "public") => some LeanApi.Core.Audience.public
+          | some (.str _ "authenticated") => some .authenticated
+          | some (.str _ "ownerOnly") => some .ownerOnly
+          | _ => none
+        (body.appArg!, audience)
+      else (body, none)
     let method ← match body.getAppFn.constName? with
       | some ``LeanApi.Core.Endpoint.post => pure "post"
       | some ``LeanApi.Core.Endpoint.get => pure "get"
@@ -390,8 +469,13 @@ def apiEndpoints (apiName : Lean.Name) : CommandElabM (Array (String × String �
         | .const name _ => if name.getString! == "operation" then some name else none
         | _ => none
       | throwError "{constant}: no published operation"
-    result := result.push (method, template, operation)
+    result := result.push { method, template, operation, constant, audience }
   return result
+
+/-- The endpoints of a portable `Api` declaration, in order: method, path template and the
+published operation constant `f.operation`. -/
+def apiEndpoints (apiName : Lean.Name) : CommandElabM (Array (String × String × Lean.Name)) := do
+  return (← apiEntries apiName).map fun entry => (entry.method, entry.template, entry.operation)
 
 /-- The `migrations := […]` entries, as rooted `LeanDb.SchemaMigration` terms. Migrations need
 the native entities, so an inline one is declared here, after the schema, under the app's
@@ -428,24 +512,36 @@ structure Accounts where
 as a part of a concept (`Domain.Organization.Membership`, `Domain.AgentRun.Attempt.Lease`). An
 entity in another namespace is not, even one inside `domain` (`Domain.V1.Organization`, when
 `Domain.V1` is a namespace and not a type). For an api at the root namespace this keeps the
-entities of every namespace out (`CounterV1.Counter`), as a plain prefix test would not. -/
+entities of every namespace out (`CounterV1.Counter`), as a plain prefix test would not. A
+storage partition's namespace (LeanDB `partition% Evidence as "evidence"`) counts as part of
+the domain: `Domain.Evidence.Measurement` is stored, in its partition's tables. -/
 def isDomainEntity (env : Lean.Environment) (domain entity : Lean.Name) : Bool :=
   partOfDomain entity.getPrefix
 where
-  /-- `name` is `domain`, or a type whose enclosing names up to `domain` are all types. -/
+  /-- `name` is `domain`, or a type (or partition namespace) whose enclosing names up to
+  `domain` are all types or partitions. -/
   partOfDomain : Lean.Name → Bool
     | .anonymous => domain.isAnonymous
     | name@(.str enclosing _) | name@(.num enclosing _) =>
-      name == domain || ((env.find? name matches some (.inductInfo _)) && partOfDomain enclosing)
+      name == domain || ((env.find? name matches some (.inductInfo _)) &&
+        partOfDomain enclosing) ||
+        ((LeanDb.Model.Deriving.partitionDeclarations.getState env).any (·.namespace == name) &&
+          partOfDomain enclosing)
 
 /-- Declare the native app `appName` for the portable `Api` constant `api`: the native schema
 (the domain entities of the api's namespace, plus the session table with accounts), the
-migrations, and `appName : NativeApp …` (with accounts) or `appName : PublicApp …` (without).
-An entity is stored when every name between the api's namespace and the entity is a type
-(`isDomainEntity`): the entities declared in the namespace, and their parts nested under them.
-Both `app%` forms run this; LeanReact's full-stack form runs it too, then sets `pages`. -/
+migrations, and `appName : NativeApp …` (with accounts), `appName : GatewayApp …` (with
+`gateway`: the `ExternalPrincipal` type the gateway's verified claims build) or
+`appName : PublicApp …` (neither). An entity is stored when every name between the api's
+namespace and the entity is a type (`isDomainEntity`): the entities declared in the namespace,
+and their parts nested under them. Every `app%` form runs this; LeanReact's full-stack form runs
+it too, then sets `pages`.
+
+Audiences (`publish`/`post`/`get <audience>`) are checked here: `.authenticated` and
+`.ownerOnly` need an app that authenticates, and a `.public` read is served with the cache
+policy its entry declared (`.publicETag` for a view by default). -/
 def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrationTerms : Array Syntax)
-    (apiRef : Syntax) : CommandElabM Unit := do
+    (apiRef : Syntax) (gateway : Option Lean.Name := none) : CommandElabM Unit := do
   let rootIdent := LeanApi.Core.Declarations.rootIdent
   let delabTerm := LeanApi.Core.Declarations.delabTerm
   let withRootNamespace := LeanApi.Core.Declarations.withRootNamespace
@@ -484,7 +580,8 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
   let migrations ← declareMigrations appName migrationTerms
   -- One publication per endpoint.
   let mut entries : Array (Lean.Name × Term × Term) := #[]
-  for (method, template, operation) in ← withRef apiRef (apiEndpoints api) do
+  for entry in ← withRef apiRef (apiEntries api) do
+    let (method, template, operation) := (entry.method, entry.template, entry.operation)
     discard <| withRef apiRef (liftTermElabM (checkRoute method template operation))
     if entries.any (·.1 == operation) then
       throwErrorAt apiRef "{operation.getPrefix} is already routed; an operation has one route"
@@ -507,27 +604,72 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
       lambdaTelescope family fun _ body => do
         if body.isConstOf ``Unit then return none
         let actorTerm ← delabTerm body
-        return some (body.isAppOfArity ``Option 1, actorTerm, ← ppExpr body)
-    let publish ← match accounts, actor with
-      | none, none =>
-        let fn := rootIdent (if query then ``LeanApi.Native.assemblePublicQueryAt else ``LeanApi.Native.assemblePublicCommandAt)
-        `($fn codecs $binding $opIdent $requirements)
-      | none, some (_, _, shown) =>
+        return some (body.isAppOfArity ``Option 1, actorTerm, ← ppExpr body, body)
+    -- `.authenticated` and `.ownerOnly` serve a signed-in caller: the app must authenticate.
+    if let some audience := entry.audience then
+      if audience != .public && accounts.isNone && gateway.isNone then
+        throwErrorAt apiRef "\"{template}\" is published {audience.name} by {api}, but app% {appName} has no \
+          `authentication :=`, so no caller is ever signed in. Add `authentication := gateway A` \
+          (an `ExternalPrincipal` A) or `authentication := P with C`."
+    -- A `.public` read is served with the cache policy its entry declared.
+    let cache ← if entry.audience == some .public && query then
+        some <$> `(({ policy := ($(rootIdent entry.constant)).cache } : LeanApi.Core.QueryCache $opIdent))
+      else pure none
+    let publicQuery (fn : Lean.Name) (prefixArgs : Array Term) : CommandElabM Term := do
+      let fnIdent := rootIdent fn
+      match cache with
+      | some cache => `($fnIdent $prefixArgs* $binding $opIdent $requirements (cache := $cache))
+      | none => `($fnIdent $prefixArgs* $binding $opIdent $requirements)
+    -- Quoted, so they carry the macro scopes of the `build` binders below.
+    let codecsIdent : Term ← `(codecs)
+    let contextIdent : Term ← `(context)
+    let gatewayIdent : Term ← `(gateway)
+    let publish ← match gateway, accounts, actor with
+      | some _, _, none =>
+        if query then publicQuery ``LeanApi.Native.assemblePublicQueryAt #[codecsIdent]
+        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements)
+      | some gatewayType, _, some (optional, actorTerm, shown, actorType) =>
+        -- The actor is the gateway's principal (or `Option` of it), built from verified claims.
+        let isGatewayActor ← liftTermElabM do
+          let inner := if actorType.isAppOfArity ``Option 1 then actorType.appArg! else actorType
+          isDefEq inner (mkConst gatewayType)
+        unless isGatewayActor do
+          throwErrorAt apiRef "{function} takes an actor ({shown}), but app% {appName} authenticates with \
+            `gateway {gatewayType}`: its operations take `{gatewayType}` or `Option {gatewayType}`"
+        let principal := rootIdent gatewayType
+        let resolve ← if optional then `(LeanApi.Native.gatewayOptionalActor $principal $gatewayIdent)
+          else `(LeanApi.Native.gatewayActor $principal $gatewayIdent)
+        if query then
+          `(LeanApi.Native.gatewayQueryAt (Actor := fun _ => $actorTerm) $resolve $codecsIdent $binding $opIdent $requirements)
+        else
+          `(LeanApi.Native.gatewayCommandAt (Actor := fun _ => $actorTerm) $resolve $codecsIdent $binding $opIdent $requirements)
+      | none, none, none =>
+        if query then publicQuery ``LeanApi.Native.assemblePublicQueryAt #[codecsIdent]
+        else `(LeanApi.Native.assemblePublicCommandAt $codecsIdent $binding $opIdent $requirements)
+      | none, none, some (_, _, shown, _) =>
         -- No accounts, no actor: an operation that needs a signed-in user cannot be served.
         throwErrorAt apiRef "{function} takes an actor ({shown}), but app% {appName} has no accounts, \
           so its operations must take none. Serve this api with a credential instead: declare \
           `credential C.profile C.hash` and add `authentication := P with C`."
-      | some accounts, actor =>
+      | none, some accounts, actor =>
         -- The Principal dictionaries are passed by name: their profile index is a class
         -- projection that instance search does not unfold.
         let fn := rootIdent (if query then ``LeanApi.Native.assembleQueryAt else ``LeanApi.Native.assembleCommandAt)
         match actor with
         | none =>
           if query then
-            `(LeanApi.Native.assembleAnonymousQueryAt context codecs $binding $opIdent $requirements)
+            publicQuery ``LeanApi.Native.assembleAnonymousQueryAt #[contextIdent, codecsIdent]
           else
             `($fn (Actor := fun _ => Unit) context codecs $binding $opIdent $requirements)
-        | some (optional, actorTerm, _) =>
+        | some (optional, actorTerm, shown, actorType) =>
+          -- Sessions build `Principal` actors; a gateway principal needs `authentication := gateway`.
+          let isSessionActor ← liftTermElabM do
+            let inner := if actorType.isAppOfArity ``Option 1 then actorType.appArg! else actorType
+            return (← synthInstance? (mkApp (mkConst ``LeanApi.Core.Principal) inner)).isSome
+          unless isSessionActor do
+            throwErrorAt apiRef "{function} takes the gateway actor {shown}, but app% {appName} \
+              authenticates with sessions (`authentication := P with C`); serve it with \
+              `authentication := gateway A`"
           let helper := rootIdent (if optional then ``LeanApi.Native.optionalPrincipalActor else ``LeanApi.Native.principalActor)
           let profileId := rootIdent accounts.profile
           `($fn (Actor := fun _ => $actorTerm) (actorContext := $helper (P := $profileId) inferInstance rfl) context codecs $binding $opIdent $requirements)
@@ -540,6 +682,19 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
   let publications ← `([$pubTerms,*])
   let descriptions ← `([$descTerms,*])
   let migrationList ← `([$migrations,*])
+  let noAccounts : CommandElabM Term := do
+    let terms : Array Term ← entries.mapM fun (operation, _, _) => do
+      let opId := rootIdent operation
+      `(LeanApi.Native.requireNoAccounts $opId)
+    `(([$terms,*] : List (Ontology.Validation Unit)))
+  if let some gatewayType := gateway then
+    let principal := rootIdent gatewayType
+    elabCommand (← `(def $base : LeanApi.Native.GatewayApp $schema $principal := {
+      build := fun gateway codecs => ($(← noAccounts)).forM id |>.bind fun _ =>
+        LeanApi.Native.Application.create $publications
+      descriptions := $descriptions
+      migrations := $migrationList }))
+    return
   match accounts with
   | some accounts =>
     let profileId := rootIdent accounts.profile
@@ -555,11 +710,8 @@ def declareApiApp (appName api : Lean.Name) (accounts : Option Accounts) (migrat
       authOperations := $authOperations
       migrations := $migrationList }))
   | none =>
-    let noAccTerms : Array Term ← entries.mapM fun (operation, _, _) => do
-      let opId := rootIdent operation
-      `(LeanApi.Native.requireNoAccounts $opId)
     elabCommand (← `(def $base : LeanApi.Native.PublicApp $schema := {
-      build := fun codecs => (([$noAccTerms,*] : List (Ontology.Validation Unit)).forM id).bind fun _ =>
+      build := fun codecs => ($(← noAccounts)).forM id |>.bind fun _ =>
         LeanApi.Native.Application.create $publications
       descriptions := $descriptions
       migrations := $migrationList }))
@@ -577,6 +729,25 @@ accounts. `C` is the credential entity the domain declared with `credential C.pr
 (`P` its profile entity); the sessions are a library-owned table. -/
 syntax (name := accountsApp) "app% " ident " where " &"authentication" ":=" ident " with " ident
   &"api" ":=" ident (appMigrations)? : command
+
+/-- `app% Name where authentication := gateway A api := api`: serve a portable `Api` whose users
+sign in at a gateway (an identity provider at the edge). `A` is the app's `ExternalPrincipal`
+type (`deriving ExternalPrincipal`), built from the claims the gateway verified
+(`LeanApi.Native.Gateway`); there is no credential or session table. Operations take `A`,
+`Option A` or no actor. -/
+syntax (name := gatewayApp) "app% " ident " where " &"authentication" ":=" &"gateway" ident
+  &"api" ":=" ident (appMigrations)? : command
+
+@[command_elab gatewayApp]
+def elabGatewayApp : CommandElab := fun stx => withRef stx do
+  let principal ← resolveGlobalConstNoOverload (TSyntax.mk (ks := `ident) stx[6])
+  let isPrincipal ← liftTermElabM do
+    return (← synthInstance? (mkApp (mkConst ``LeanApi.Core.ExternalPrincipal) (mkConst principal))).isSome
+  unless isPrincipal do
+    throwErrorAt stx[6] "{principal} is not a gateway principal; declare it with `deriving ExternalPrincipal` (a `private mk ::` structure with `subject : Subject`)"
+  let api ← resolveGlobalConstNoOverload (TSyntax.mk (ks := `ident) stx[9])
+  declareApiApp ((← getCurrNamespace) ++ stx[1].getId) api none
+    ((stx[10].getOptional?.map (·[3].getSepArgs)).getD #[]) stx[9] (gateway := some principal)
 
 @[command_elab publicApp]
 def elabPublicApp : CommandElab := fun stx => withRef stx do

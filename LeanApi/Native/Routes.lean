@@ -54,7 +54,7 @@ def checkRoute (method template : String) (operation : Lean.Name) : MetaM Expr :
       unless names.contains name do
         unless bindsQuery do
           throwError "GET \"{template}\": input field {name} of {operation} is not bound by a path parameter; use getQuery to bind query parameters"
-        let some codec ← resolveQueryParam? fieldType
+        let some codec ← resolveFieldQueryParam? (type.getArg! 2) name fieldType
           | throwError "query parameter {name} in \"{template}\" binds {operation} input field {name} : {fieldType}, which has no QueryParam instance"
         queryFields := queryFields.push (← mkAppOptM ``QueryFieldBinding.of
           #[some (toExpr name), some fieldType, some codec, none])

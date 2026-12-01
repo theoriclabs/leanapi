@@ -165,6 +165,10 @@ partial def scanFlow (f : Lean.Name) (params : Array Lean.Name) (actors : Array 
             | .query => .query
           nodes.modify (·.push { kind := node.kind, effect, detail := node.entity, constraints := node.constraints,
                                  write := effect == .command })
+          -- A view's join legs read their target entities too (ETag validators, invalidation).
+          for target in node.joined do
+            unless target == node.entity do
+              nodes.modify (·.push { kind := node.kind, effect := .query, detail := target })
           let referenced := match fn with
             | .const ``StorageRequest.joinViewPage _ => some `U
             | .const ``StorageRequest.linkField _ => some `T
@@ -230,6 +234,26 @@ def checkExternalCalls (f : Lean.Name) (nodes ordered : Array Node) : MetaM Unit
       let capability := ((nodes[index]?).bind (·.capability)).getD .anonymous
       throwError "cannot publish `{f}`: op.write_before_external: it writes{target} (`{write.kind}`) before `External.run {capability}`. The external call runs outside the writer transaction, after the reads; every write must come after it"
 
+/-- What publication recorded about a published function, for the checks an `Api` entry makes
+after `derive_operation` (its declared `uses`, the read-only partition guard). -/
+structure PublishedInfo where
+  function : Lean.Name
+  /-- `f.uses`: the external capabilities it calls. -/
+  uses : Array Lean.Name := #[]
+  /-- The entities it writes (`FlowMetadata.writeEntities`), as declared names. -/
+  writes : Array Lean.Name := #[]
+  deriving Inhabited
+
+initialize publishedInfoExt : SimplePersistentEnvExtension PublishedInfo (NameMap PublishedInfo) ←
+  registerSimplePersistentEnvExtension {
+    addEntryFn := fun map info => map.insert info.function info
+    addImportedFn := fun modules => modules.foldl (init := {}) fun map infos =>
+      infos.foldl (init := map) fun map info => map.insert info.function info }
+
+/-- What `derive_operation f` recorded for `f`. -/
+def publishedInfo? (env : Environment) (f : Lean.Name) : Option PublishedInfo :=
+  (publishedInfoExt.getState env).find? f
+
 /-- A parameter of a published function. -/
 structure Parameter where
   name : Lean.Name
@@ -287,10 +311,18 @@ private def kindTerm : Contract.OperationKind → Term
   | .command => mkIdent ``Contract.OperationKind.command
   | .query => mkIdent ``Contract.OperationKind.query
 
-/-- Generate the `Operation` value and its input record for a published function. -/
-def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
+/-- Generate the `Operation` value and its input record for a published function.
+
+`wholeInput`: `f` takes exactly one non-actor argument, and that argument's record type IS the
+input (`f.Input` abbreviates it), rather than a record with one field. A published view's read
+(`publish … X`) uses it, so its endpoint's input is `X.Params`/`X.Key` itself. `identity`
+overrides the operation identity's namespace and name (default: `f`'s prefix and last name). -/
+def deriveOperation (f : Lean.Name) (ref : Syntax) (wholeInput : Bool := false)
+    (identity : Option (String × String) := none) : CommandElabM Unit := do
   if (← getEnv).contains (f ++ `operation) then return
   let shape ← liftTermElabM <| shapeOf f
+  if wholeInput && (shape.params.filter (!·.actor)).size != 1 then
+    throwErrorAt ref "cannot publish `{f}` with its argument as the whole input: it must take exactly one argument besides the actor"
   -- Wire codecs for authored value types (error, output, inputs) declared in this module.
   Deriving.ensureWire shape.error
   Deriving.ensureWire shape.output
@@ -307,6 +339,9 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
   let inputIdent := rootIdent inputName
   if inputs.isEmpty then
     elabCommand (← `(abbrev $inputIdent := Unit))
+  else if wholeInput then
+    let inputTy ← liftTermElabM <| delabTerm inputs[0]!.type
+    elabCommand (← `(abbrev $inputIdent := $inputTy))
   else
     let fieldDecls ← liftTermElabM <| inputs.mapM (m := TermElabM) fun p => do
       let fieldId := mkIdent p.name
@@ -370,13 +405,19 @@ def deriveOperation (f : Lean.Name) (ref : Syntax) : CommandElabM Unit := do
         let mut callArgs := #[]
         for p in shape.params do
           if p.actor then callArgs := callArgs.push actor
+          else if wholeInput then callArgs := callArgs.push input
           else callArgs := callArgs.push (← mkAppM (inputName ++ p.name) #[input])
         let invocation := mkAppN flow (#[resources, requirements, scope] ++ callArgs)
         let binders := #[resources, requirements, scope, actor, input]
         Requirements.addDefinition (f ++ `bodyWithResources) (← mkForallFVars binders result) (← mkLambdaFVars binders invocation)
   let ns := f.getPrefix
-  let namespaceText := if ns.isAnonymous then "domain" else ns.toString
-  let identity ← `({ namespaceName := $(quote namespaceText), name := $(quote f.getString!), version := "1" })
+  let (namespaceText, nameText) := identity.getD (if ns.isAnonymous then "domain" else ns.toString, f.getString!)
+  let identity ← `({ namespaceName := $(quote namespaceText), name := $(quote nameText), version := "1" })
+  -- Recorded for the `Api` entry's checks (declared `uses`, read-only partitions).
+  modifyEnv fun env => publishedInfoExt.addEntry env
+    { function := f, uses := uses.toArray,
+      writes := (nodes.filterMap fun node =>
+        if node.effect == .command && !node.detail.isEmpty then some node.detail.toName else none).toList.eraseDups.toArray }
   let failures ← liftTermElabM <| failuresOf shape.error
   let failureTerms : Array Term := failures.toArray.map fun s => quote s
   let actorText ← liftTermElabM do

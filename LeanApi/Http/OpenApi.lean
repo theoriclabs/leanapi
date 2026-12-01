@@ -11,6 +11,11 @@
   belongs to a proved operation table. `coverageReport` lists routes outside
   the proved set; `requireCoverage` fails the build/test when an unproved
   route is not explicitly allowed.
+
+  **Deprecated since 0.8.0** (Surface C; golden spec §4.2, docs/CANONICAL_API.md): new code
+  authors with `LeanApi.Core` and serves with `LeanApi.Native` (`app%`). Kept for existing
+  apps; removed in the next minor release. The canonical manifest is `GET /api/manifest`,
+  and typed clients come from `LeanContract.Generate`.
 -/
 import LeanApi.Http.Router
 import Lean.Data.Json
@@ -54,6 +59,7 @@ private def problemResponse (desc : String) : Json :=
   Json.mkObj [("description", .str desc),
     ("content", Json.mkObj [("application/problem+json", Json.mkObj [("schema", Json.mkObj [("$ref", .str "#/components/schemas/Problem")])])])]
 
+@[deprecated "the served manifest (`GET /api/manifest`) and `LeanContract.Generate` describe `app%` routes" (since := "0.8.0")]
 def Router.openApi (r : Router) (docs : Docs) (title : String) (version : String) : Json :=
   let byPath : List (String × List (String × Json)) :=
     r.routes.toList.foldl (init := []) fun acc c =>
@@ -95,6 +101,7 @@ def Router.openApi (r : Router) (docs : Docs) (title : String) (version : String
           ("detail", Json.mkObj [("type", .str "string")])])])])])]
 
 /-- `GET /openapi.json` and `GET /docs` (a page that loads the spec). -/
+@[deprecated "the served manifest (`GET /api/manifest`) and `LeanContract.Generate` describe `app%` routes" (since := "0.8.0")]
 def docsRoutes (spec : Json) (title : String := "API") : List Route := [
   Route.get "/openapi.json" fun _ => pure (Res.json spec),
   Route.get "/docs" fun _ => pure (Res.html s!"<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title></head>

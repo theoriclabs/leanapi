@@ -18,6 +18,10 @@
   So a stack of typed stages can enter a theorem: the inner app's
   status/body claims survive `decorate`, and `guard` either answers with
   something independent of hidden data or is transparent.
+
+  **Deprecated since 0.8.0** (Surface C; golden spec §4.2, docs/CANONICAL_API.md): new code
+  authors with `LeanApi.Core` and serves with `LeanApi.Native` (`app%`). Kept for existing
+  apps; removed in the next minor release.
 -/
 import LeanApi.Http.Middleware
 
@@ -106,6 +110,7 @@ theorem guard_observes (n : String) (os : List Observes) (d : Req → Option Res
 
 end Stage
 
+@[deprecated "serve with `LeanApi.Native` (`app%`); see docs/CANONICAL_API.md" (since := "0.8.0")]
 def Stack.ofStages (ss : List Stage) : Stack := Stack.of (ss.map Stage.toMiddleware)
 
 def describeStages (ss : List Stage) : String := "\n".intercalate (ss.map Stage.describe)

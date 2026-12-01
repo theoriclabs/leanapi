@@ -22,3 +22,18 @@ import LeanApi.Http.Listen
 import LeanApi.Http.DbEndpoint
 import LeanApi.Http.DbProblem
 import LeanApi.Props
+
+/-! # `LeanApi`: the HTTP toolkit (not the authoring surface)
+
+This umbrella imports the HTTP toolkit, the runtime, auth and the proof kernel. It imports none
+of `LeanApi.Core`, `LeanApi.Native` or `LeanApi.Publication`, so it is not where an application
+starts. The one canonical path (docs/CANONICAL_API.md, golden spec L5 and §4.2):
+
+* author with `import LeanApi.Core` (`Op`/`ReadOp`, `Rule`/`validate`, `def api : Api := [...]`
+  with `publish`/`post`/`get <audience>` entries), and
+* serve with `import LeanApi.Native` (`app% Name where … api := api`).
+
+Surface C below (`LeanApi.Api σ` and `api!`, `Http/{Typed,OpenApi,Multipart,Listen,DbProblem}`)
+is deprecated for new code; Surface B (`LeanApi.DbApi`, `Http/DbEndpoint`) is kept only as the
+proved bridge (`Http/DbContract`). The other `Http/*`, `Auth/*`, `Runtime/*` modules are internal:
+dependencies of the canonical path, not authoring surfaces. -/
