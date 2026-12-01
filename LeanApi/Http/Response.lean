@@ -60,6 +60,19 @@ def sse (stream : Http.SseStream) : Res :=
       ("connection", "keep-alive"), ("x-accel-buffering", "no")]
     stream := some stream }
 
+/-- A stream of newline-delimited JSON values (`application/x-ndjson`): the producer sends one
+`SseEvent.raw` line per value; an idle stream sends empty lines, which NDJSON readers skip
+(`Res.streamHeartbeat`). -/
+def ndjson (stream : Http.SseStream) : Res :=
+  { headers := [("content-type", "application/x-ndjson"), ("cache-control", "no-cache"),
+      ("connection", "keep-alive"), ("x-accel-buffering", "no")]
+    stream := some stream }
+
+/-- What an idle stream sends to keep its connection open, in its media type's framing: an empty
+line for NDJSON (whose lines are JSON values), an SSE comment otherwise. -/
+def streamHeartbeat (r : Res) : Http.SseEvent :=
+  if (r.header? "content-type").any (·.startsWith "application/x-ndjson") then .raw "\n" else .keepalive
+
 def bodyText (r : Res) : String := String.fromUTF8? r.body |>.getD ""
 
 def empty (status : Nat := 204) : Res := { status }
@@ -236,7 +249,7 @@ def Res.toStd (r : Res) (context : Option Std.CancellationContext := none)
   match r.responseBody with
   | .bytes bytes => bytesToStd r bytes
   | .sse produce =>
-    match ← produce.start context heartbeatMs sse with
+    match ← produce.start context heartbeatMs sse r.streamHeartbeat with
     | .ok body => return (Response.new.status (statusOf r.status) |>.headers (headersOf r)).body body
     | .error refusal =>
       let refused := sseRefused refusal

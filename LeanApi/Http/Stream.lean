@@ -9,6 +9,9 @@ namespace LeanApi.Http
 inductive SseEvent where
   | message (event data : String)
   | comment (text : String)
+  /-- Bytes written as they are: the frames of a stream in another framing (one NDJSON line,
+  or the empty line an NDJSON stream sends as its heartbeat). -/
+  | raw (text : String)
 
 private def lines (text : String) : List String :=
   ((text.replace "\r\n" "\n").replace "\r" "\n").splitOn "\n"
@@ -18,6 +21,10 @@ def SseEvent.render : SseEvent → String
     let name := if event.contains '\r' || event.contains '\n' then "" else s!"event: {event}\n"
     name ++ String.join ((lines data).map (s!"data: {·}\n")) ++ "\n"
   | .comment text => String.join ((lines text).map (s!": {·}\n")) ++ "\n"
+  | .raw text => text
+
+/-- The heartbeat of an SSE stream: a comment, which clients ignore. -/
+def SseEvent.keepalive : SseEvent := .comment "keepalive"
 
 def SseEvent.json (event : String) (value : Lean.Json) : SseEvent :=
   .message event value.compress
@@ -139,9 +146,11 @@ open Std Std.Http Std.Async in
 /-- Start a producer on `pool`, off the HTTP scheduler. `.error` when the pool refuses the
 stream (`.busy` past `maxStreams`, `.stopped` after `drain`): nothing was started, and the
 caller answers before any response byte is sent. The rendezvous body bounds queued writes;
-closing it releases any blocked send. The heartbeat shares the send permit with events. -/
+closing it releases any blocked send. The heartbeat (`heartbeat`, an SSE comment by default)
+shares the send permit with events. -/
 def SseStream.start (produce : SseStream) (parent : Option Std.CancellationContext)
-    (heartbeatMs : Nat := 15000) (pool : SsePool := sseStreams) :
+    (heartbeatMs : Nat := 15000) (pool : SsePool := sseStreams)
+    (heartbeat : SseEvent := .keepalive) :
     Async (Except LeanApi.SubmitError Body.Any) := do
   if let .error refused ← pool.admit then return .error refused
   let body ← Body.mkStream
@@ -188,7 +197,7 @@ def SseStream.start (produce : SseStream) (parent : Option Std.CancellationConte
         unless alive do break
         if ← permit.tryAcquire then
           try
-            unless ← send (.comment "keepalive") do break
+            unless ← send heartbeat do break
           finally permit.release
     return .ok { Body.Any.ofBody body with close }
 
@@ -197,8 +206,9 @@ open Std Std.Http Std.Async in
 that ends at once (an `EventSource` client reconnects), never one that hangs with
 heartbeats only. `Res.toStd` uses `start` and answers a refusal with `503`. -/
 def SseStream.toStd (produce : SseStream) (parent : Option Std.CancellationContext)
-    (heartbeatMs : Nat := 15000) (pool : SsePool := sseStreams) : Async Body.Any := do
-  match ← produce.start parent heartbeatMs pool with
+    (heartbeatMs : Nat := 15000) (pool : SsePool := sseStreams)
+    (heartbeat : SseEvent := .keepalive) : Async Body.Any := do
+  match ← produce.start parent heartbeatMs pool heartbeat with
   | .ok body => return body
   | .error _ =>
     let body ← Body.mkStream
