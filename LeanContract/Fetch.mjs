@@ -1,4 +1,7 @@
 // Browser transport for explicitly registered operation codecs, independent of LeanJS ABI.
+// Domain results are values; every other failure is a `CallFailure` whose `kind` mirrors the portable
+// `Contract.CallFailure` (LeanContract/CallFailure.lean): transport, protocol, decode, incompatible,
+// unauthenticated, forbidden, cancelled, and versionAhead (`503 storage.version_ahead`).
 export class CallFailure extends Error {
   constructor(kind, code, detail = null) {
     super(code); this.name = 'CallFailure'; this.kind = kind; this.code = code; this.detail = detail;
@@ -37,6 +40,15 @@ export function decodeNat(value) {
 }
 
 const identityKey = value => JSON.stringify([value.namespace, value.name, value.version]);
+
+// `Contract.versionAheadCode`: a stored `Versioned` row is newer than the server's code (after a
+// rollback). Served as 503; retry later. Never a 500 server bug, never a domain error.
+export const VERSION_AHEAD = 'storage.version_ahead';
+// `Contract.cancelledCode`: a client abort, or a server that saw the client go.
+export const CANCELLED = 'request.cancelled';
+// `Contract.Envelope.errorCodeHeader`: the precise code behind a decision-5 framework class.
+export const ERROR_CODE_HEADER = 'x-leanapp-error';
+const cancelled = (detail = null) => new CallFailure('cancelled', CANCELLED, detail);
 
 const bodylessMethods = ['GET', 'HEAD', 'DELETE'];
 const bodyMethods = ['POST', 'PUT', 'PATCH'];
@@ -100,6 +112,16 @@ const FRAMEWORK = Object.freeze({
   internal: { status: 500, kind: 'protocol', code: 'server.internal' },
 });
 
+// The precise code refines two classes, as `Contract.Envelope.Framework.failure`: `unavailable` with
+// storage.version_ahead is versionAhead, and `conflict` with request.cancelled is cancelled. Without
+// the code (no header, or a header the browser may not read), every class keeps its old failure.
+function frameworkFailure(name, errorCode, body) {
+  if (name === 'unavailable' && errorCode === VERSION_AHEAD) return new CallFailure('versionAhead', VERSION_AHEAD, body);
+  if (name === 'conflict' && errorCode === CANCELLED) return cancelled(body);
+  const { kind, code } = FRAMEWORK[name];
+  return new CallFailure(kind, code, body);
+}
+
 // `{"error": "ctor"}` / `{"error": {"tag": ctor, …fields}}` back to the codec's tagged form.
 function taggedError(payload) {
   if (typeof payload === 'string') return { tag: payload, value: null };
@@ -112,7 +134,7 @@ function taggedError(payload) {
 }
 
 // Decision 5 envelope: `{"ok": v}` or `{"error": …}`, no operation metadata in the body.
-function decodeEnvelope(operation, status, body) {
+function decodeEnvelope(operation, status, body, errorCode) {
   const protocol = code => { throw new CallFailure('protocol', code, body); };
   if (Object.hasOwn(body, 'ok')) {
     wireObject(body, ['ok']);
@@ -122,7 +144,8 @@ function decodeEnvelope(operation, status, body) {
   wireObject(body, ['error']);
   const tagged = taggedError(body.error);
   if (tagged === null) protocol('response.invalid_error');
-  const framework = typeof body.error === 'string' && Object.hasOwn(FRAMEWORK, body.error) ? FRAMEWORK[body.error] : null;
+  const name = typeof body.error === 'string' && Object.hasOwn(FRAMEWORK, body.error) ? body.error : null;
+  const framework = name === null ? null : FRAMEWORK[name];
   // A domain constructor may share a framework code's name; the status tells them apart.
   if (operation.decodeError && !(framework && framework.status === status)) {
     let error = null;
@@ -134,7 +157,7 @@ function decodeEnvelope(operation, status, body) {
       return { ok: false, error };
     }
   }
-  if (framework && framework.status === status) throw new CallFailure(framework.kind, framework.code, body);
+  if (framework && framework.status === status) throw frameworkFailure(name, errorCode, body);
   protocol('response.unknown_error');
 }
 
@@ -185,13 +208,14 @@ function queryString(params, fields, removeFields) {
   return search ? `?${search}` : '';
 }
 
-// Domain results remain values. Transport/authority/protocol failures are CallFailure.
-export function decodeHttpReply(operation, status, body) {
+// Domain results remain values. Transport/authority/protocol failures are CallFailure. `errorCode` is
+// the response's `x-leanapp-error` header (or a stream's terminal `code`), when there is one.
+export function decodeHttpReply(operation, status, body, errorCode = null) {
   const expected = operation.identity;
   const protocol = code => { throw new CallFailure('protocol', code, body); };
   // Both envelopes are decoded during the transition, so the server can switch on its own.
   if (body && typeof body === 'object' && !Array.isArray(body) && (Object.hasOwn(body, 'ok') || Object.hasOwn(body, 'error')))
-    return decodeEnvelope(operation, status, body);
+    return decodeEnvelope(operation, status, body, errorCode);
   if (body?.tag === 'success' || body?.tag === 'domainError') {
     wireObject(body, ['operation', 'tag', 'value']);
     if (!equalIdentity(body.operation, expected)) protocol('response.operation_mismatch');
@@ -217,37 +241,72 @@ export function decodeHttpReply(operation, status, body) {
   if (body?.tag === 'decode' && status === 400) throw new CallFailure('decode', 'server.decode', body.errors);
   if (body?.tag === 'protocol' && status >= 400 && status <= 599) {
     if (typeof body.code !== 'string') throw new CallFailure('decode', 'decode.string', body.code);
+    if (status === 503 && body.code === VERSION_AHEAD) throw new CallFailure('versionAhead', VERSION_AHEAD, body);
+    if (status === 409 && body.code === CANCELLED) throw cancelled(body);
     protocol(body.code);
   }
   protocol('response.unknown_envelope');
 }
 
-async function readCommandStream(operation, response, onProgress, signal) {
+// Streamed command replies. Both framings carry the same frames: `progress` (the operation's progress
+// value) until one terminal `result` or `error` (`{status, body}` of the buffered reply, plus the
+// optional `code` of its `x-leanapp-error` header).
+//   SSE     `text/event-stream`      event: progress / data: <json>, frames separated by a blank line
+//   NDJSON  `application/x-ndjson`   one `{"event": "progress", "data": <json>}` object per line
+// Unknown events are ignored. Progress is decoded with the operation's codec before `onProgress`
+// sees it; after an abort no further progress is delivered and the call fails as cancelled.
+const STREAMS = Object.freeze({ 'text/event-stream': 'sse', 'application/x-ndjson': 'ndjson' });
+
+async function readCommandStream(operation, response, onProgress, signal, framing) {
   const protocol = (code, detail) => { throw new CallFailure('protocol', code, detail); };
-  const cancelled = () => new CallFailure('cancelled', 'request.cancelled');
   if (response.status !== 200 || !response.body?.getReader) protocol('response.invalid_stream');
   const reader = response.body.getReader();
   const stop = () => { void reader.cancel().catch(() => {}); };
   signal?.addEventListener('abort', stop, { once: true });
   const decoder = new TextDecoder();
-  let buffer = '', event = '', data = [];
-  function frame() {
-    const kind = event, value = data.join('\n');
-    event = ''; data = [];
-    if (!['progress', 'result', 'error'].includes(kind) || value === '') return;
-    let payload;
-    try { payload = parseJson(value); }
-    catch (cause) { throw new CallFailure('decode', 'response.invalid_event_json', cause); }
+  // One frame; returns the decoded reply for a terminal frame.
+  function deliver(kind, payload) {
     if (kind === 'progress') {
       onProgress(operation.decodeProgress(payload));
       return;
     }
-    wireObject(payload, ['status', 'body']);
-    const { status, body } = payload;
-    if (kind === 'result' ? status !== 200 : !Number.isInteger(status) || status < 400 || status > 599)
+    const coded = payload !== null && typeof payload === 'object' && Object.hasOwn(payload, 'code');
+    wireObject(payload, coded ? ['status', 'body', 'code'] : ['status', 'body']);
+    const { status, body } = payload, code = coded ? payload.code : null;
+    if ((coded && typeof code !== 'string') ||
+        (kind === 'result' ? status !== 200 : !Number.isInteger(status) || status < 400 || status > 599))
       protocol('response.invalid_event_status', payload);
-    return decodeHttpReply(operation, status, body);
+    return decodeHttpReply(operation, status, body, code);
   }
+  const parse = text => {
+    try { return parseJson(text); }
+    catch (cause) { throw new CallFailure('decode', 'response.invalid_event_json', cause); }
+  };
+  let event = '', data = [];
+  // One line of the stream; returns the decoded reply once a terminal frame completes.
+  function line(text) {
+    if (framing === 'ndjson') {
+      if (text.trim() === '') return;
+      const frame = parse(text);
+      wireObject(frame, ['event', 'data']);
+      if (typeof frame.event !== 'string') protocol('response.invalid_event', frame);
+      return ['progress', 'result', 'error'].includes(frame.event) ? deliver(frame.event, frame.data) : undefined;
+    }
+    if (text === '') {
+      const kind = event, value = data.join('\n');
+      event = ''; data = [];
+      if (!['progress', 'result', 'error'].includes(kind) || value === '') return;
+      return deliver(kind, parse(value));
+    }
+    if (text.startsWith(':')) return;
+    const colon = text.indexOf(':');
+    const field = colon < 0 ? text : text.slice(0, colon);
+    let value = colon < 0 ? '' : text.slice(colon + 1);
+    if (value.startsWith(' ')) value = value.slice(1);
+    if (field === 'event') event = value;
+    if (field === 'data') data.push(value);
+  }
+  let buffer = '';
   try {
     for (;;) {
       if (signal?.aborted) throw cancelled();
@@ -265,23 +324,22 @@ async function readCommandStream(operation, response, onProgress, signal) {
         if (end < 0) break;
         const at = start + end;
         if (!chunk.done && buffer[at] === '\r' && at + 1 === buffer.length) break;
-        const line = buffer.slice(start, at);
+        const text = buffer.slice(start, at);
         start = at + (buffer[at] === '\r' && buffer[at + 1] === '\n' ? 2 : 1);
-        if (line === '') {
-          const terminal = frame();
-          if (signal?.aborted) throw cancelled();
-          if (terminal !== undefined) return terminal;
-        } else if (!line.startsWith(':')) {
-          const colon = line.indexOf(':');
-          const field = colon < 0 ? line : line.slice(0, colon);
-          let value = colon < 0 ? '' : line.slice(colon + 1);
-          if (value.startsWith(' ')) value = value.slice(1);
-          if (field === 'event') event = value;
-          if (field === 'data') data.push(value);
-        }
+        const terminal = line(text);
+        if (signal?.aborted) throw cancelled();
+        if (terminal !== undefined) return terminal;
       }
       buffer = buffer.slice(start);
-      if (chunk.done) protocol('response.missing_terminal_event');
+      if (chunk.done) {
+        // An NDJSON stream may end its last line without a newline; an SSE event needs its blank line.
+        if (framing === 'ndjson' && buffer !== '') {
+          const terminal = line(buffer);
+          if (signal?.aborted) throw cancelled();
+          if (terminal !== undefined) return terminal;
+        }
+        protocol('response.missing_terminal_event');
+      }
     }
   } finally {
     signal?.removeEventListener('abort', stop);
@@ -344,20 +402,23 @@ export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = 
           throw new CallFailure('protocol', 'operation.progress_unavailable');
         init.headers = { ...init.headers, accept: 'text/event-stream, application/json' };
       }
+      // An already-aborted call never reaches the network.
+      if (signal?.aborted) throw cancelled(signal.reason ?? null);
       let response;
       try {
         response = await fetchImpl(url, { ...init, signal, credentials: 'same-origin', redirect: 'error' });
       } catch (cause) {
-        throw new CallFailure(signal?.aborted ? 'cancelled' : 'transport',
-          signal?.aborted ? 'request.cancelled' : 'request.failed', cause);
+        if (signal?.aborted) throw cancelled(cause);
+        throw new CallFailure('transport', 'request.failed', cause);
       }
       const media = response.headers?.get?.('content-type')?.split(';')[0].trim().toLowerCase();
-      if (media === 'text/event-stream') {
+      const framing = Object.hasOwn(STREAMS, media ?? '') ? STREAMS[media] : null;
+      if (framing !== null) {
         if (!wantsProgress) {
           void response.body?.cancel().catch(() => {});
           throw new CallFailure('protocol', 'response.unexpected_stream');
         }
-        return readCommandStream(operation, response, onProgress, signal);
+        return readCommandStream(operation, response, onProgress, signal, framing);
       }
       let body;
       try {
@@ -368,11 +429,11 @@ export function createHttpClient({ operations, baseURL = '', fetch: fetchImpl = 
         } else body = await response.json();
       }
       catch (cause) {
-        throw new CallFailure(signal?.aborted ? 'cancelled' : 'decode',
-          signal?.aborted ? 'request.cancelled' : 'response.invalid_json', cause);
+        if (signal?.aborted) throw cancelled(cause);
+        throw new CallFailure('decode', 'response.invalid_json', cause);
       }
-      if (signal?.aborted) throw new CallFailure('cancelled', 'request.cancelled');
-      return decodeHttpReply(operation, response.status, body);
+      if (signal?.aborted) throw cancelled();
+      return decodeHttpReply(operation, response.status, body, response.headers?.get?.(ERROR_CODE_HEADER) ?? null);
     },
   });
 }
