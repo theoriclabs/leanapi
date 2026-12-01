@@ -8,14 +8,16 @@ import TestsNative.Wave3Views
 import TestsNative.PublishViews
 import TestsNative.AuthStorageChecks
 import TestsNative.PostgresParity
+import TestsNative.ExternalCapTests
 import LeanApiTests.TransactionClock
 import LeanApi.Native
 
 /-! `leanapi_native_checks`: the native layer's in-process checks, one subcommand per gate:
 `views`, `contract`, `prepared`, `kdf`, `read`, `command`, `routes` (`routes --serve` serves the app),
-`post` (`post serve` serves the post's app), `auth-storage` (AU-4) and `postgres` (PostgreSQL
-runtime parity: offline checks always, live ones when `LEANDB_PG_URL` is set). No argument
-runs them all. -/
+`post` (`post serve` serves the post's app), `auth-storage` (AU-4), `postgres` (PostgreSQL
+runtime parity: offline checks always, live ones when `LEANDB_PG_URL` is set) and `external`
+(THE-288: external work in three phases, on SQLite always and on PostgreSQL when `LEANDB_PG_URL`
+is set; `external serve` serves its gateway app). No argument runs them all. -/
 
 namespace KdfGateChecks
 open LeanApi.Native
@@ -72,6 +74,8 @@ def main (args : List String) : IO UInt32 := do
   | ["auth-storage"] => AuthStorageChecks.run; pure 0
   | ["postgres"] => PgParityChecks.run
   | ["postgres", "serve"] => PgParityChecks.serve
+  | ["external"] => ExternalCapChecks.run
+  | ["external", "serve"] => ExternalCapChecks.serve
   | [] =>
     HttpChecks.run
     Wave3Views.run
@@ -85,7 +89,8 @@ def main (args : List String) : IO UInt32 := do
     let post ← PostAppChecks.main []
     AuthStorageChecks.run
     let postgres ← PgParityChecks.run
-    pure (if preparedCode == 0 && routes == 0 && post == 0 && postgres == 0 then 0 else 1)
+    let external ← ExternalCapChecks.run
+    pure (if preparedCode == 0 && routes == 0 && post == 0 && postgres == 0 && external == 0 then 0 else 1)
   | _ => do
-    IO.eprintln "usage: leanapi_native_checks [http | views | contract | prepared | kdf | read | command | routes [--serve] | post [serve] | auth-storage | postgres [serve]]"
+    IO.eprintln "usage: leanapi_native_checks [http | views | contract | prepared | kdf | read | command | routes [--serve] | post [serve] | auth-storage | postgres [serve] | external [serve]]"
     pure 2

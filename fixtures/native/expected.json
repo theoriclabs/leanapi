@@ -8,5 +8,6 @@
   "RouteGetCommand": "GET \"/parties/:party/rsvp\" requires a query operation",
   "RouteMissingParam": "path parameter :id in \"/parties/:id/rsvp\" has no matching input field",
   "RoutePathCodec": "path parameter :password",
-  "RouteQueryOptIn": "use getQuery to bind query parameters"
+  "RouteQueryOptIn": "use getQuery to bind query parameters",
+  "MissingExternalImpl": "no `ExternalImpl ExtLab.SimEngine` instance is in scope"
 }
