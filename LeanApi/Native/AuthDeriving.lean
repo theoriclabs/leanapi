@@ -60,6 +60,7 @@ def elabNativeCredentialStorage : CommandElab := fun stx => do
     let tCsrf := rootIdent (session ++ `csrfDigest)
     let tVersion := rootIdent (session ++ `credentialVersion)
     let tMk := rootIdent (session ++ `mk)
+    let tDigestPath := rootIdent (session ++ `digestPath)
     elabCommand (← `(@[reducible] instance : LeanApi.Native.Auth.HasStorage $s $p
         (LeanDb.Native.HasEntityStorage.storage (s := $s) (T := $p)) where
       storage := {
@@ -77,7 +78,17 @@ def elabNativeCredentialStorage : CommandElab := fun stx => do
           let some row ← LeanDb.Txn.lookup $t $tUniqueByDigest digest | pure ()
           let reference ← LeanDb.Except.orAbort (LeanApi.Native.publicRef row.id) (fun _ => LeanApi.Native.fault "storage.invalid_identity")
           discard <| (LeanDb.Native.HasEntityStorage.storage (s := $s) (T := $t)).update (LeanDb.Model.Trusted.row (Scope := Unit) reference row.val)
-            (LeanDb.Model.Change.set (field := "revoked") true) ([] : List (LeanDb.Model.Constraint Empty)) LeanApi.Native.storageFault }))
+            (LeanDb.Model.Change.set (field := "revoked") true) ([] : List (LeanDb.Model.Constraint Empty)) LeanApi.Native.storageFault
+        sessionEntity := inferInstance
+        -- Portable (PostgreSQL): one keyed read on the unique digest column.
+        sessionFind := fun digest => do
+          let page ← LeanDb.Model.Program.request (LeanDb.Model.StorageRequest.queryPage
+            (resources := LeanDb.Native.storageResources $s)
+            (LeanDb.Native.HasEntityStorage.storage (s := $s) (T := $t))
+            [LeanDb.Model.ColFilter.on $tDigestPath (.eq digest)]
+            (LeanDb.Model.OrderSpec.byColumn $tDigestPath .asc) 1 none)
+          return page.rows[0]?
+        sessionRevoke := LeanDb.Model.Change.set (field := "revoked") true }))
     -- Fix the concrete canonical dictionary at derivation time: instance search cannot recover
     -- this dependent dictionary from an unresolved family.
     elabCommand (← `(instance : LeanApi.Core.HasAuthResource (LeanApi.Native.resources $s) $p
