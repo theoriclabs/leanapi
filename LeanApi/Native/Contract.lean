@@ -43,18 +43,25 @@ def frameworkReply (codecs : Contract.Http.Codecs) : CallError ε → Res
   | .cancelled => privateReply (Res.json (Contract.Http.protocolResponse "request.cancelled") 409)
 
 /-- The stable public code of a database fault: `database.busy` (locking, retryable),
-`storage.corrupt` (a stored row or value that does not decode or fails its check, e.g. a
-raw-SQL edit), else `database.unavailable`. The fault's message (table, column, SQL) is
-never sent. -/
+`storage.version_ahead` (a stored `deriving Versioned` value whose version a newer binary
+wrote, e.g. during a rolling deploy: `DbFault.isVersionAhead`), `storage.corrupt` (a stored row
+or value that does not decode or fails its check, e.g. a raw-SQL edit), else
+`database.unavailable`. The fault's message (table, column, SQL) is never sent. -/
 def faultCode : DbFault → String
   | .locking _ => "database.busy"
-  | .corruption _ => "storage.corrupt"
+  | fault@(.corruption _) => if fault.isVersionAhead then "storage.version_ahead" else "storage.corrupt"
   | _ => "database.unavailable"
+
+/-- The status of a database fault: `503` for a transient one (locking) and for a row a newer
+binary wrote (`storage.version_ahead`: this process is behind, not the data corrupt), else
+`500`. -/
+def faultStatusOf (fault : DbFault) : Nat :=
+  if fault.isVersionAhead then 503 else faultStatus fault
 
 /-- Infrastructure detail never enters a public envelope. Locking remains retryable. -/
 def databaseReply (fault : DbFault) : Res :=
-  let res := privateReply (Res.json (Contract.Http.protocolResponse (faultCode fault)) (faultStatus fault))
-  if faultStatus fault == 503 then res.setHeader "retry-after" "1" else res
+  let res := privateReply (Res.json (Contract.Http.protocolResponse (faultCode fault)) (faultStatusOf fault))
+  if faultStatusOf fault == 503 then res.setHeader "retry-after" "1" else res
 
 /-- The framework class of a failure (decision 5), with its precise code for the
 `x-leanapp-error` header. The body never carries infrastructure detail. -/
@@ -93,7 +100,7 @@ def databaseReplyAt (format : BodyFormat) (fault : DbFault) : Res :=
   match format with
   | .envelope => databaseReply fault
   | .plain => envelopeFailure (.protocol ⟨faultCode fault,
-      some (if faultStatus fault == 503 then 503 else 500), ""⟩ : CallError Empty)
+      some (if faultStatusOf fault == 503 then 503 else 500), ""⟩ : CallError Empty)
 
 /-- Status policy and codecs are paired with their operation before erasure. -/
 def resultReplyAt (format : BodyFormat) (codecs : Contract.Http.Codecs) (operation : Operation kind Input Output Error)

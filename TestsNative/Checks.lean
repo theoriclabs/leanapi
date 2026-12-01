@@ -5,11 +5,12 @@ import TestsNative.NativeChecks
 import TestsNative.RouteChecks
 import TestsNative.PostApp
 import TestsNative.Wave3Views
+import TestsNative.PublishViews
 import LeanApiTests.TransactionClock
 import LeanApi.Native
 
 /-! `leanapi_native_checks`: the native layer's in-process checks, one subcommand per gate:
-`contract`, `prepared`, `kdf`, `read`, `command`, `routes` (`routes --serve` serves the app),
+`views`, `contract`, `prepared`, `kdf`, `read`, `command`, `routes` (`routes --serve` serves the app),
 `post` (`post serve` serves the post's app). No argument runs them all. -/
 
 namespace KdfGateChecks
@@ -55,7 +56,8 @@ def prepared : IO UInt32 := do
 
 def main (args : List String) : IO UInt32 := do
   match args with
-  | ["http"] => HttpChecks.run; Wave3Views.run; pure 0
+  | ["http"] => HttpChecks.run; Wave3Views.run; PublishViews.run; pure 0
+  | ["views"] => PublishViews.run; pure 0
   | ["contract"] => NativeFixture.run; pure 0
   | ["prepared"] => prepared
   | ["kdf"] => KdfGateChecks.run; pure 0
@@ -66,6 +68,7 @@ def main (args : List String) : IO UInt32 := do
   | [] =>
     HttpChecks.run
     Wave3Views.run
+    PublishViews.run
     NativeFixture.run
     let preparedCode ← prepared
     KdfGateChecks.run
@@ -75,5 +78,5 @@ def main (args : List String) : IO UInt32 := do
     let post ← PostAppChecks.main []
     pure (if preparedCode == 0 && routes == 0 && post == 0 then 0 else 1)
   | _ => do
-    IO.eprintln "usage: leanapi_native_checks [http | contract | prepared | kdf | read | command | routes [--serve] | post [serve]]"
+    IO.eprintln "usage: leanapi_native_checks [http | views | contract | prepared | kdf | read | command | routes [--serve] | post [serve]]"
     pure 2
